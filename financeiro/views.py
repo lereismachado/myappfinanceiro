@@ -12,6 +12,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 from django.views.generic import CreateView, ListView, UpdateView
 from decimal import Decimal
+import re
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -336,6 +337,7 @@ FILTROS_RETORNO_EVENTOS = (
     "group_card_invoices",
     "card_purchase_date",
     "dashboard_context",
+    "filtro_salvo",
 )
 
 
@@ -378,6 +380,19 @@ def _url_retorno_lancamento(request, periodo: str, destino_padrao="eventos"):
     return f"{reverse(destino)}?{urlencode(parametros)}"
 
 
+def _redirecionar_apos_exclusao_lancamento(request):
+    periodo_post = request.POST.get("period", "")
+    campos_retorno = {"return_to", "period", "account", "card", *FILTROS_RETORNO_EVENTOS}
+    if not periodo_post and not campos_retorno.intersection(request.GET):
+        return redirect("eventos")
+
+    url = _url_retorno_lancamento(request, periodo_post)
+    token = request.POST.get("estado_filtros_retorno", "")
+    if url.startswith(f"{reverse('eventos')}?") and re.fullmatch(r"[0-9a-f]{32}", token):
+        url = f"{url}#filtros-exclusao={token}"
+    return redirect(url)
+
+
 @login_required
 def lancamentos(request):
     try:
@@ -414,6 +429,11 @@ def lancamentos(request):
         _dados_filtro_lancamentos(filtro)
         for filtro in FiltroLancamentos.objects.filter(usuario=request.user)
     ]
+    filtro_salvo = request.GET.get("filtro_salvo", "")
+    contexto["filtro_salvo_selecionado"] = ""
+    if any(filtro["id"] == filtro_salvo for filtro in contexto["filtros_salvos"]):
+        contexto["filtro_salvo_selecionado"] = filtro_salvo
+        contexto["filtros_query"] += f"&{urlencode({'filtro_salvo': filtro_salvo})}"
     contexto["campos_filtros_salvos"] = list(CriteriosFiltroLancamentosForm.base_fields)
     contexto["form_nome_filtro"] = NomeFiltroLancamentosForm(auto_id="saved_filter_%s")
     contexto["cartoes_filtros_salvos"] = [
@@ -2113,8 +2133,7 @@ def excluir_evento(request, pk):
     except (ValidationError, ProtectedError, EventoFinanceiro.DoesNotExist) as exc:
         mensagem = exc.messages[0] if isinstance(exc, ValidationError) else "Há vínculos com este lançamento. Revise os vínculos antes de excluir."
         messages.error(request, mensagem)
-    periodo = request.GET.get("period") or request.POST.get("period")
-    return redirect(_url_retorno_lancamento(request, periodo or "", "eventos") if periodo else "eventos")
+    return _redirecionar_apos_exclusao_lancamento(request)
 
 
 @login_required
@@ -2130,5 +2149,4 @@ def excluir_parcela_evento(request, pk):
     except (ValidationError, ProtectedError, ParcelaCartao.DoesNotExist) as exc:
         mensagem = exc.messages[0] if isinstance(exc, ValidationError) else "Há vínculos com esta parcela. Revise a fatura antes de excluir."
         messages.error(request, mensagem)
-    periodo = request.GET.get("period") or request.POST.get("period")
-    return redirect(_url_retorno_lancamento(request, periodo or "", "eventos") if periodo else "eventos")
+    return _redirecionar_apos_exclusao_lancamento(request)
