@@ -35,6 +35,10 @@
   @media(max-width:700px){.monthly-category-summary-title{align-items:flex-start;font-size:19px}.monthly-category-summary-title .analysis-basis-badge{order:3}.monthly-category-insights{padding:13px}.monthly-category-insights-head{display:grid;gap:5px}.monthly-category-insights-period{white-space:normal}.monthly-category-insight-overview{grid-template-columns:1fr}.monthly-category-intro{display:grid;gap:6px}.monthly-category-scroll-hint{display:block}.monthly-category-legend{display:grid;gap:7px}.monthly-category-table{min-width:1510px}.monthly-category-table th:first-child,.monthly-category-table td:first-child{min-width:190px;max-width:190px}.monthly-category-subcategory th{padding-left:30px}.monthly-category-ranking-change{align-items:flex-start;flex-direction:column;gap:4px}}
   @media(max-width:1100px){.monthly-category-table{min-width:1350px}.monthly-category-table th:not(:first-child):not(:last-child){width:88px}.monthly-category-table th:last-child{width:105px}}
   @media(max-width:700px){.monthly-category-table{min-width:1280px}.monthly-category-table th:first-child,.monthly-category-table td:first-child{width:170px;min-width:170px;max-width:170px}.monthly-category-table th:not(:first-child):not(:last-child){width:84px}.monthly-category-table th:last-child{width:100px}}
+  .notification-alert-entry{display:grid;gap:6px;margin-top:9px;font-size:13px;overflow-wrap:anywhere}
+  .notification-alert-entry small{display:block;color:var(--muted)}
+  .notification-alert-values>div{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px}
+  .notification-alert-values strong{white-space:nowrap}
 </style>
 
 <div class="overview-page">
@@ -973,30 +977,13 @@
       updateNotificationsBadge(data.naoLidas || 0);
       return data;
     };
-    const renderNotification = (notification) => {
-      const item = document.createElement('details');
-      item.className = `notification-item${notification.lida ? '' : ' is-unread'}`;
-      const summary = document.createElement('summary');
-      summary.className = 'notification-summary';
-      const heading = document.createElement('div');
-      heading.append(
-        createTextElement('h3', '', notification.titulo),
-        createTextElement('span', 'small', formatNotificationDate(notification.dataReferencia)),
-      );
-      const updated = createTextElement('time', '', dateTimeFormatter.format(new Date(notification.atualizadaEm)));
-      updated.dateTime = notification.atualizadaEm;
-      summary.append(heading, updated);
-      item.append(summary);
-
-      const content = document.createElement('div');
-      content.className = 'notification-content';
-      content.append(createTextElement('p', 'notification-message', notification.mensagem));
+    const renderPrevisaoDiaria = (content, previsao) => {
       const totals = document.createElement('div');
       totals.className = 'notification-totals';
       [
-        ['Receitas', notification.conteudo.totais.receitas, 'amount-positive'],
-        ['Despesas', notification.conteudo.totais.despesas, 'amount-negative'],
-        ['Saldo previsto', notification.conteudo.totais.saldoPrevisto, Number(notification.conteudo.totais.saldoPrevisto) >= 0 ? 'amount-positive' : 'amount-negative'],
+        ['Receitas', previsao.totais.receitas, 'amount-positive'],
+        ['Despesas', previsao.totais.despesas, 'amount-negative'],
+        ['Saldo previsto', previsao.totais.saldoPrevisto, Number(previsao.totais.saldoPrevisto) >= 0 ? 'amount-positive' : 'amount-negative'],
       ].forEach(([label, value, className]) => {
         const total = createTextElement('div', 'notification-total', label);
         total.append(createMoney(value, className));
@@ -1004,7 +991,7 @@
       });
       content.append(totals);
 
-      notification.conteudo.contas.forEach((grupo) => {
+      previsao.contas.forEach((grupo) => {
         const account = document.createElement('section');
         account.className = 'notification-account';
         const accountHead = document.createElement('div');
@@ -1034,6 +1021,78 @@
         });
         content.append(account);
       });
+    };
+
+    const renderItensAlerta = (content, itens) => {
+      const sections = new Map();
+      const percentFormatter = new Intl.NumberFormat('pt-BR', {style: 'percent', maximumFractionDigits: 2});
+      for (const item of itens) {
+        if (!sections.has(item.grupo)) {
+          const section = document.createElement('section');
+          section.className = 'notification-account';
+          section.append(createTextElement('h4', 'notification-account-head', item.grupo));
+          sections.set(item.grupo, section);
+          content.append(section);
+        }
+        const details = document.createElement('div');
+        details.className = 'notification-alert-entry';
+        const description = document.createElement('div');
+        description.append(
+          createTextElement('strong', '', item.titulo),
+          createTextElement('small', '', item.detalhe),
+        );
+        if (item.url?.startsWith('/')) {
+          const url = new URL(item.url, window.location.origin);
+          if (url.origin === window.location.origin) {
+            const link = createTextElement('a', 'link-button', 'Conferir');
+            link.href = url.href;
+            description.append(link);
+          }
+        }
+        details.append(description);
+        const values = document.createElement('div');
+        values.className = 'notification-alert-values';
+        if (item.percentual != null) {
+          const percent = createTextElement('strong', '', percentFormatter.format(Number(item.percentual) / 100));
+          percent.dataset.sensitiveValue = '';
+          percent.dataset.originalValue = percent.textContent;
+          values.append(percent);
+        }
+        for (const {rotulo, valor} of item.valores || []) {
+          const line = document.createElement('div');
+          line.append(createTextElement('small', '', rotulo), createMoney(valor));
+          values.append(line);
+        }
+        details.append(values);
+        sections.get(item.grupo).append(details);
+      }
+    };
+
+    const renderNotification = (notification) => {
+      const item = document.createElement('details');
+      item.className = `notification-item${notification.lida ? '' : ' is-unread'}`;
+      const summary = document.createElement('summary');
+      summary.className = 'notification-summary';
+      const heading = document.createElement('div');
+      heading.append(
+        createTextElement('h3', '', notification.titulo),
+        createTextElement('span', 'small', formatNotificationDate(notification.dataReferencia)),
+      );
+      const updated = createTextElement('time', '', dateTimeFormatter.format(new Date(notification.atualizadaEm)));
+      updated.dateTime = notification.atualizadaEm;
+      summary.append(heading, updated);
+      item.append(summary);
+
+      const content = document.createElement('div');
+      content.className = 'notification-content';
+      if (notification.mensagem) {
+        content.append(createTextElement('p', 'notification-message', notification.mensagem));
+      }
+      if (notification.tipo === 'PREVISAO_DIARIA') {
+        renderPrevisaoDiaria(content, notification.conteudo);
+      } else if (Array.isArray(notification.conteudo?.itens)) {
+        renderItensAlerta(content, notification.conteudo.itens);
+      }
 
       const actions = document.createElement('div');
       actions.className = 'notification-actions';

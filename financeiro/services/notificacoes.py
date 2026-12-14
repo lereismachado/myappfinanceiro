@@ -2,20 +2,37 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from functools import partial
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
 
-from financeiro.models import ExecucaoCentralNotificacao, NotificacaoCentral
+from financeiro.models import EstadoAlertaNotificacao, ExecucaoCentralNotificacao, NotificacaoCentral
+from financeiro.services import alertas_notificacoes
 from financeiro.services.previsoes import consultar_previsoes
 
 
 TIPO_PREVISAO_DIARIA = NotificacaoCentral.Tipo.PREVISAO_DIARIA
+TIPO_RESUMO_SEMANAL = NotificacaoCentral.Tipo.RESUMO_SEMANAL
 TEMPO_BLOQUEIO = timedelta(minutes=30)
+GERADORES_ALERTAS = {
+    NotificacaoCentral.Tipo.SALDO_PROJETADO: alertas_notificacoes.alertas_saldo_projetado,
+    NotificacaoCentral.Tipo.VENCIMENTOS_PROXIMOS: alertas_notificacoes.alertas_vencimentos,
+    NotificacaoCentral.Tipo.ORCAMENTO_COMPROMETIDO: alertas_notificacoes.alertas_comprometimento_orcamento,
+    NotificacaoCentral.Tipo.RECEBIMENTO_ATRASADO: alertas_notificacoes.alertas_recebimentos_atrasados,
+    NotificacaoCentral.Tipo.FECHAMENTO_BLOQUEADO: alertas_notificacoes.alertas_fechamentos_bloqueados,
+    TIPO_RESUMO_SEMANAL: alertas_notificacoes.resumo_semanal_gastos,
+}
+
+
+def tipos_notificacoes_habilitados() -> tuple[str, ...]:
+    if settings.CENTRAL_NOTIFICACOES_NOVOS_ALERTAS:
+        return (TIPO_PREVISAO_DIARIA, *GERADORES_ALERTAS)
+    return (TIPO_PREVISAO_DIARIA,)
 
 
 def _hash_conteudo(conteudo: dict) -> str:
@@ -106,7 +123,83 @@ def processar_notificacao_usuario(usuario, data_referencia) -> str:
     return "atualizada"
 
 
-def processar_previsoes_diarias(data_referencia) -> dict:
+def _salvar_alerta_usuario(usuario, tipo, data_referencia, itens: list[dict]) -> str:
+    if not itens:
+        return "sem_resultado"
+    existente = NotificacaoCentral.objects.select_for_update().filter(
+        usuario=usuario, tipo=tipo, data_referencia=data_referencia,
+    ).first()
+    # Alertas operacionais preservam os assuntos já apresentados na data.
+    anteriores = existente.conteudo["itens"] if existente and tipo != TIPO_RESUMO_SEMANAL else []
+    por_assunto = {item["assunto"]: item for item in anteriores}
+    por_assunto.update((item["assunto"], item) for item in itens)
+    conteudo = {"itens": sorted(por_assunto.values(), key=lambda item: (item["grupo"], item["assunto"]))}
+    hash_atual = _hash_conteudo(conteudo)
+    if existente and existente.hash_conteudo == hash_atual and tipo == TIPO_RESUMO_SEMANAL:
+        return "inalterada"
+    campos = {
+        "titulo": NotificacaoCentral.Tipo(tipo).label,
+        "mensagem": "" if tipo != TIPO_RESUMO_SEMANAL else "Gastos da última semana completa por âmbito.",
+        "conteudo": conteudo,
+        "hash_conteudo": hash_atual,
+    }
+    if not existente:
+        NotificacaoCentral.objects.create(
+            usuario=usuario, tipo=tipo, data_referencia=data_referencia, **campos,
+        )
+        return "criada"
+    for campo, valor in campos.items():
+        setattr(existente, campo, valor)
+    existente.lida_em = None
+    existente.arquivada_em = None
+    existente.arquivada_automaticamente = False
+    existente.save(update_fields=[
+        *campos, "lida_em", "arquivada_em", "arquivada_automaticamente", "atualizado_em",
+    ])
+    return "atualizada"
+
+
+@transaction.atomic
+def processar_alertas_usuario(usuario, data_referencia: date, *, tipo: str) -> str:
+    # Serializa avaliações do mesmo usuário inclusive na troca de data de referência.
+    if not get_user_model().objects.select_for_update().filter(pk=usuario.pk, is_active=True).only("pk").first():
+        return "sem_resultado"
+    if tipo == TIPO_RESUMO_SEMANAL:
+        itens = GERADORES_ALERTAS[tipo](usuario, data_referencia)
+        return _salvar_alerta_usuario(usuario, tipo, data_referencia, [item.conteudo() for item in itens])
+    estados = EstadoAlertaNotificacao.objects.filter(usuario=usuario, tipo=tipo)
+    if estados.filter(ultima_data_avaliada__gt=data_referencia).exists():
+        return "inalterada"
+    candidatos = GERADORES_ALERTAS[tipo](usuario, data_referencia)
+    ativos = {estado.assunto: estado for estado in estados.exclude(gatilho="")}
+    novos_itens = []
+    for item in candidatos:
+        anterior = ativos.pop(item.assunto, None)
+        if anterior and anterior.gatilho == item.gatilho and anterior.nivel >= item.nivel:
+            continue
+        EstadoAlertaNotificacao.objects.update_or_create(
+            usuario=usuario,
+            tipo=tipo,
+            assunto=item.assunto,
+            defaults={
+                "gatilho": item.gatilho,
+                "nivel": item.nivel,
+                "ultima_data_avaliada": data_referencia,
+            },
+        )
+        novos_itens.append(item.conteudo())
+    if ativos:
+        estados.filter(pk__in=[estado.pk for estado in ativos.values()]).update(
+            gatilho="", nivel=0, ultima_data_avaliada=data_referencia, atualizado_em=timezone.now(),
+        )
+    # Avança a referência dos assuntos ativos que não mudaram, inclusive em reprocessamentos.
+    estados.exclude(gatilho="").filter(ultima_data_avaliada__lt=data_referencia).update(
+        ultima_data_avaliada=data_referencia,
+    )
+    return _salvar_alerta_usuario(usuario, tipo, data_referencia, novos_itens)
+
+
+def _processar_usuarios(data_referencia, processar_usuario) -> dict:
     resultado = {
         "usuarios_processados": 0,
         "notificacoes_criadas": 0,
@@ -117,7 +210,7 @@ def processar_previsoes_diarias(data_referencia) -> dict:
     usuarios = get_user_model().objects.filter(is_active=True).only("id").order_by("id")
     for usuario in usuarios.iterator(chunk_size=100):
         try:
-            acao = processar_notificacao_usuario(usuario, data_referencia)
+            acao = processar_usuario(usuario, data_referencia)
             resultado["usuarios_processados"] += 1
             if acao == "criada":
                 resultado["notificacoes_criadas"] += 1
@@ -130,14 +223,18 @@ def processar_previsoes_diarias(data_referencia) -> dict:
     return resultado
 
 
+def processar_previsoes_diarias(data_referencia) -> dict:
+    return _processar_usuarios(data_referencia, processar_notificacao_usuario)
+
+
 def _horario_agendado() -> time:
     return time.fromisoformat(settings.CENTRAL_NOTIFICACOES_HORARIO)
 
 
 @transaction.atomic
-def _reivindicar_execucao(data_referencia, agora: datetime, *, forcar: bool):
+def _reivindicar_execucao(data_referencia, agora: datetime, *, tipo: str, forcar: bool):
     execucao, _ = ExecucaoCentralNotificacao.objects.select_for_update().get_or_create(
-        tipo=TIPO_PREVISAO_DIARIA,
+        tipo=tipo,
         data_referencia=data_referencia,
     )
     if execucao.bloqueado_ate and execucao.bloqueado_ate > agora:
@@ -170,20 +267,32 @@ def _reivindicar_execucao(data_referencia, agora: datetime, *, forcar: bool):
     return execucao
 
 
-def executar_ciclo_notificacoes(*, agora: datetime | None = None, forcar: bool = False):
+def executar_ciclo_notificacoes(
+    *, agora: datetime | None = None, forcar: bool = False, tipo: str = TIPO_PREVISAO_DIARIA,
+):
     agora = agora or timezone.now()
     data_referencia = timezone.localdate(agora)
     if not forcar and timezone.localtime(agora).time() < _horario_agendado():
         return None
 
-    execucao = _reivindicar_execucao(data_referencia, agora, forcar=forcar)
+    if tipo not in tipos_notificacoes_habilitados():
+        return None
+    if tipo == TIPO_RESUMO_SEMANAL:
+        data_referencia -= timedelta(days=data_referencia.weekday())
+    execucao = _reivindicar_execucao(data_referencia, agora, tipo=tipo, forcar=forcar)
     if not execucao:
         return None
+    execucao_atual = ExecucaoCentralNotificacao.objects.filter(
+        pk=execucao.pk, tentativas=execucao.tentativas,
+    )
 
     try:
-        resultado = processar_previsoes_diarias(data_referencia)
+        if tipo == TIPO_PREVISAO_DIARIA:
+            resultado = processar_previsoes_diarias(data_referencia)
+        else:
+            resultado = _processar_usuarios(data_referencia, partial(processar_alertas_usuario, tipo=tipo))
     except Exception:
-        ExecucaoCentralNotificacao.objects.filter(pk=execucao.pk).update(
+        execucao_atual.update(
             status=ExecucaoCentralNotificacao.Status.ERRO,
             concluido_em=agora,
             bloqueado_ate=None,
@@ -208,7 +317,7 @@ def executar_ciclo_notificacoes(*, agora: datetime | None = None, forcar: bool =
     if possui_erros and execucao.tentativas < settings.CENTRAL_NOTIFICACOES_MAX_TENTATIVAS:
         proxima_tentativa = concluido_em + timedelta(seconds=settings.CENTRAL_NOTIFICACOES_INTERVALO_RETRY)
 
-    ExecucaoCentralNotificacao.objects.filter(pk=execucao.pk).update(
+    execucao_atual.update(
         status=status,
         concluido_em=concluido_em,
         bloqueado_ate=None,

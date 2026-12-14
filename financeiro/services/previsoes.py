@@ -58,7 +58,7 @@ def _dados_titulo(titulo: Titulo) -> dict:
     }
 
 
-def _alocacoes_titulo(titulo: Titulo) -> list[dict]:
+def alocacoes_titulo(titulo: Titulo) -> list[dict]:
     saldo_restante = titulo.saldo_aberto
     alocacoes = []
     for programacao in titulo.programacoes.all():
@@ -86,7 +86,7 @@ def _alocacoes_titulo(titulo: Titulo) -> list[dict]:
     return alocacoes
 
 
-def consultar_previsoes(usuario, inicio: date, fim: date) -> dict:
+def titulos_elegiveis_previsoes(usuario):
     elegibilidade = Q(
         fatura__usuario=usuario,
         fatura__cartao__usuario=usuario,
@@ -97,7 +97,7 @@ def consultar_previsoes(usuario, inicio: date, fim: date) -> dict:
         evento__situacao=Situacao.PREVISTO,
         evento__natureza__in=NATUREZAS_DIRETAS,
     )
-    titulos = (
+    return (
         Titulo.objects.filter(
             elegibilidade,
             usuario=usuario,
@@ -116,11 +116,13 @@ def consultar_previsoes(usuario, inicio: date, fim: date) -> dict:
         .order_by("vencimento", "id")
     )
 
+
+def consultar_previsoes(usuario, inicio: date, fim: date) -> dict:
     grupos = {}
     totais = {"receitas": ZERO, "despesas": ZERO}
-    for titulo in titulos:
+    for titulo in titulos_elegiveis_previsoes(usuario):
         dados_titulo = _dados_titulo(titulo)
-        for alocacao in _alocacoes_titulo(titulo):
+        for alocacao in alocacoes_titulo(titulo):
             if not inicio <= alocacao["data"] <= fim:
                 continue
             conta = alocacao["conta"]

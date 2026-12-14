@@ -546,10 +546,10 @@ def _titulos_previstos_conta(
     )
 
 
-def _carregar_parcelas_cartao(usuario, cartoes: list[Cartao]) -> list[ParcelaCartao]:
+def _carregar_parcelas_cartao(usuario, cartoes: list[Cartao], *, somente_realizadas=False) -> list[ParcelaCartao]:
     if not cartoes:
         return []
-    parcelas = list(
+    parcelas = (
         ParcelaCartao.objects.filter(
             compra__usuario=usuario,
             compra__cartao_id__in=[cartao.pk for cartao in cartoes],
@@ -566,7 +566,9 @@ def _carregar_parcelas_cartao(usuario, cartoes: list[Cartao]) -> list[ParcelaCar
         )
         .order_by("compra_id", "numero", "id")
     )
-    return parcelas
+    if somente_realizadas:
+        parcelas = parcelas.filter(situacao=Situacao.REALIZADO)
+    return list(parcelas)
 
 
 def _carregar_compras_cartao(
@@ -1553,12 +1555,8 @@ def _faturas_fechadas_sem_baixa(usuario, cartoes: list[Cartao], ciclo: str) -> D
     )
 
 
-def calcular_posicao_contas(usuario, contas: list[Conta], hoje: date, fim_previsao: date) -> list[dict]:
-    """Monta saldos por conta sem misturar fluxo efetivo e previsões."""
-    if not contas:
-        return []
-
-    contas_por_id = {conta.pk: conta for conta in contas}
+def calcular_saldos_atuais(usuario, contas: list[Conta], hoje: date) -> dict[int, Decimal]:
+    """Consolida saldo inicial e movimentos realizados até a data informada."""
     saldos = {}
     for conta in contas:
         referencia = conta.data_saldo_inicial
@@ -1585,8 +1583,16 @@ def calcular_posicao_contas(usuario, contas: list[Conta], hoje: date, fim_previs
         )
         for movimento in totais:
             saldos[movimento["conta_id"]] += movimento["total"] or ZERO
+    return saldos
 
-    previsoes = {conta_id: {"entradas": ZERO, "saidas": ZERO} for conta_id in contas_por_id}
+
+def calcular_posicao_contas(usuario, contas: list[Conta], hoje: date, fim_previsao: date) -> list[dict]:
+    """Monta saldos por conta sem misturar fluxo efetivo e previsões."""
+    if not contas:
+        return []
+
+    saldos = calcular_saldos_atuais(usuario, contas, hoje)
+    previsoes = {conta.pk: {"entradas": ZERO, "saidas": ZERO} for conta in contas}
     titulos = list(
         Titulo.objects.filter(
             usuario=usuario,
@@ -1788,6 +1794,7 @@ def carregar_contribuicoes_dashboard(
     aplicar_composicao_dashboard=False,
     analysis_basis="competence",
     incluir_previstos_conta=False,
+    somente_parcelas_realizadas=False,
 ) -> dict:
     data_inicial, data_final = _intervalo_dashboard(date_from, date_to, periodo)
     fim_exclusivo = data_final + timedelta(days=1)
@@ -1804,7 +1811,11 @@ def carregar_contribuicoes_dashboard(
     natureza = _normalizar_filtro(natureza, NATUREZAS_ANALITICAS)
     analysis_basis = normalizar_base_analise(analysis_basis)
     categorias = _mapa_categorias(usuario)
-    parcelas_carregadas = _carregar_parcelas_cartao(usuario, filtros["cartoes_filtrados"])
+    parcelas_carregadas = _carregar_parcelas_cartao(
+        usuario,
+        filtros["cartoes_filtrados"],
+        somente_realizadas=somente_parcelas_realizadas,
+    )
     movimentos = _movimentos_conta(usuario, contas_filtradas, data_inicial, fim_exclusivo)
     titulos_previstos = (
         _titulos_previstos_conta(usuario, contas_filtradas, data_inicial, fim_exclusivo)

@@ -613,6 +613,7 @@ def consultar_lancamentos(
             return False
         return True
 
+    ambito_filtro = ROTULOS_AMBITO.get(analysis_scope) if not detalhe_analitico else None
     filtradas = []
     for linha in linhas:
         categorias_linha = [categorias_por_id[item_id] for item_id in linha.categoria_ids if item_id in categorias_por_id]
@@ -623,6 +624,8 @@ def consultar_lancamentos(
         if pessoa_id and linha.pessoa_id != pessoa_id:
             continue
         if situacao != "all" and linha.situacao_valor != situacao:
+            continue
+        if ambito_filtro and linha.ambito != ambito_filtro:
             continue
         if busca_normalizada:
             texto = " ".join((linha.descricao, linha.pessoa, linha.categoria, linha.documento)).casefold()

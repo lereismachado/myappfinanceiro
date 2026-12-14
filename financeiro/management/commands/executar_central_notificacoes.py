@@ -4,8 +4,9 @@ import time
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.db import DatabaseError
+from django.utils import timezone
 
-from financeiro.services.notificacoes import executar_ciclo_notificacoes
+from financeiro.services.notificacoes import executar_ciclo_notificacoes, tipos_notificacoes_habilitados
 
 
 logger = logging.getLogger(__name__)
@@ -27,28 +28,29 @@ class Command(BaseCommand):
             raise CommandError("Use --forcar junto com --once para evitar reprocessamento continuo.")
 
         while True:
-            try:
-                execucao = executar_ciclo_notificacoes(forcar=options["forcar"])
-                if execucao:
-                    self.stdout.write(
-                        self.style.SUCCESS(
+            agora = timezone.now()
+            falha = None
+            for tipo in tipos_notificacoes_habilitados():
+                try:
+                    execucao = executar_ciclo_notificacoes(agora=agora, forcar=options["forcar"], tipo=tipo)
+                    if execucao:
+                        self.stdout.write(
                             "Central processada: "
+                            f"tipo={execucao.tipo}, data={execucao.data_referencia}, "
                             f"status={execucao.status}, usuarios={execucao.usuarios_processados}, "
                             f"criadas={execucao.notificacoes_criadas}, "
                             f"atualizadas={execucao.notificacoes_atualizadas}, "
-                            f"arquivadas={execucao.notificacoes_arquivadas}, "
-                            f"erros={len(execucao.erros)}."
+                            f"arquivadas={execucao.notificacoes_arquivadas}, erros={len(execucao.erros)}."
                         )
-                    )
-            except DatabaseError as exc:
-                logger.error("Falha de banco na central de notificacoes: %s", type(exc).__name__)
-                if options["once"]:
-                    raise CommandError("Nao foi possivel acessar o banco da central de notificacoes.") from exc
-            except Exception as exc:
-                logger.exception("Falha tecnica na central de notificacoes: %s", type(exc).__name__)
-                if options["once"]:
-                    raise CommandError("A central de notificacoes falhou.") from exc
+                except DatabaseError as exc:
+                    logger.error("Falha de banco na rotina %s: %s", tipo, type(exc).__name__)
+                    falha = exc
+                except Exception as exc:
+                    logger.error("Falha técnica na rotina %s: %s", tipo, type(exc).__name__)
+                    falha = exc
 
             if options["once"]:
+                if falha:
+                    raise CommandError("Uma ou mais rotinas da central de notificações falharam.") from falha
                 return
             time.sleep(settings.CENTRAL_NOTIFICACOES_INTERVALO_VERIFICACAO)

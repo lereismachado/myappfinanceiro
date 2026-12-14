@@ -32,7 +32,7 @@ O [Dossiê de Regras Financeiras](DOSSIER_REGRAS_FINANCEIRAS.md) reúne as regra
 - Orçamentos mensais por categoria e âmbito, com clonagem entre períodos e importação de despesas de outro mês como base para o planejamento. A Visão Geral apresenta o comprometimento do orçamento do mês e os alertas.
 - Cadastro de regras de categorização com condições e prioridades para sugerir classificações.
 - Área de Integrações para criar e revogar tokens de acesso. A consulta de previsões usa `POST /api/v1/previsoes/consulta/` com autenticação Bearer. O contrato está no [Dossiê](DOSSIER_REGRAS_FINANCEIRAS.md#33-api-de-previsões-e-central-de-notificações).
-- Central de notificações com resumo diário das previsões, leitura, arquivamento e restauração.
+- Central de notificações com resumo diário das previsões, leitura, arquivamento e restauração. Os avisos complementares de caixa, vencimentos, orçamento, recebimentos, faturas e gastos semanais são ativados por configuração.
 
 ### Importação e conciliação
 
@@ -146,6 +146,8 @@ docker compose logs -f notificacoes
 
 O serviço `web` executa `migrate --noinput` e `collectstatic --noinput` antes de iniciar o Gunicorn. O Compose publica a aplicação na porta `8099` do host. O serviço `notificacoes` executa separadamente e processa as previsões da data corrente a partir das `06:00`, no fuso `America/Cuiaba` configurado pelo Django. Se o serviço voltar mais tarde no mesmo dia, ele pode iniciar a execução daquele dia.
 
+Para habilitar os seis avisos complementares, aguarde a aplicação da migração `0023_estado_alertas_notificacoes` pelo serviço web. Defina `CENTRAL_NOTIFICACOES_NOVOS_ALERTAS=True` no `.env` e recrie o serviço `notificacoes` para ler a configuração. O padrão é `False`. Voltar para `False` interrompe os novos disparos e preserva o histórico na Central.
+
 Os valores declarados em `environment` no [Compose](docker-compose.yml) prevalecem sobre o `.env` em cada serviço. Em `web`, isso inclui `DJANGO_DEBUG`, `DJANGO_ALLOWED_HOSTS`, `DJANGO_CSRF_TRUSTED_ORIGINS` e `DJANGO_SECURE_PROXY_SSL_HEADER`. Em `notificacoes`, inclui `DJANGO_DEBUG` e as configurações `CENTRAL_NOTIFICACOES_*` de horário, intervalos e tentativas. Para mudar a origem de acesso no Docker, ajuste também a configuração correspondente no serviço `web`.
 
 Com o Compose em execução, para conferir o agendamento uma vez ou reprocessar deliberadamente a data atual, use o serviço de notificações.
@@ -201,7 +203,7 @@ $env:DJANGO_USE_SQLITE='True'
 
 Para executar todas as suítes do app de uma vez, use `manage.py test financeiro.tests --keepdb` no mesmo ambiente. Para verificações focadas em orçamentos, integração e notificações, use os módulos `test_orcamentos_realizado`, `test_api_previsoes` e `test_notificacoes` do pacote `financeiro.tests`.
 
-O repositório contém migrações do app `financeiro` até `0022_central_notificacoes`. A renomeação do índice de `SaldoContaPeriodo` está na migração `0019`. Use `showmigrations financeiro` para consultar o estado do banco selecionado. O [registro de verificação de 19/10/2026](DOSSIER_REGRAS_FINANCEIRAS.md#registro-de-verificação-de-19102026) preserva o resultado histórico de 258 testes e a correção da expectativa textual em Lançamentos.
+O repositório contém migrações do app `financeiro` até `0023_estado_alertas_notificacoes`. A renomeação do índice de `SaldoContaPeriodo` está na migração `0019`. Use `showmigrations financeiro` para consultar o estado do banco selecionado. O [registro de verificação de 19/10/2026](DOSSIER_REGRAS_FINANCEIRAS.md#registro-de-verificação-de-19102026) preserva o resultado histórico de 258 testes e a correção da expectativa textual em Lançamentos.
 
 ## Documentação
 

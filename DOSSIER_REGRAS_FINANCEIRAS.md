@@ -510,7 +510,7 @@ As regras principais estão em:
 
 Há foreign keys com `PROTECT`, `CASCADE` ou `SET` conforme entidade; constraints únicas para fatura/ciclo, parcela, rateio, título por fatura, série/número recorrente, idempotência e evidência. Não foram identificados triggers ou procedures de banco. A maior parte da regra de negócio está no Python.
 
-O app `financeiro` tem migrações versionadas de `0001` a `0022`.
+O app `financeiro` tem migrações versionadas de `0001` a `0023`.
 
 | Migração | Mudança registrada |
 |---|---|
@@ -522,6 +522,7 @@ O app `financeiro` tem migrações versionadas de `0001` a `0022`.
 | `0020` | Opção de retirar uma conta da composição da Visão Geral. |
 | `0021` | Tokens de acesso à API. |
 | `0022` | Notificações e controle de execução da Central. |
+| `0023` | Tipos complementares de aviso e estado por usuário, tipo e assunto. |
 
 Para verificar quais migrações foram aplicadas, consulte `showmigrations financeiro` no ambiente correspondente. A lista acima descreve os arquivos versionados.
 
@@ -857,3 +858,18 @@ A resposta tem `ok`, `periodo`, `totais` e `contas`. Cada grupo contém os itens
 O agendador consulta as previsões do dia para cada usuário ativo e registra uma notificação por usuário, tipo e data de referência quando há conteúdo. Uma reexecução com o mesmo conteúdo preserva a notificação. Conteúdo alterado atualiza o aviso e o marca como não lido. Se as previsões desaparecerem, o aviso existente pode ser arquivado automaticamente. A Central oferece leitura, marcação de todos como lidos, arquivamento e restauração.
 
 O serviço `notificacoes` do Compose executa o comando `executar_central_notificacoes`. A configuração versionada verifica a cada 60 segundos a partir do horário de referência de 06:00 no fuso do Django, com até três tentativas automáticas e intervalo de 15 minutos entre tentativas em caso de erro. A verificação antes do horário aguarda a janela do dia. O controle por tipo e data evita duplicar uma execução concluída, e o bloqueio temporário protege contra execuções simultâneas. O parâmetro `--once` verifica o agendamento uma vez. `--once --forcar` permite reprocessar a data corrente, sujeito ao bloqueio de uma execução em andamento.
+
+### Avisos complementares
+
+As rotinas complementares usam o mesmo agendador com controle independente por tipo e data. É necessário habilitar `CENTRAL_NOTIFICACOES_NOVOS_ALERTAS` após aplicar a migração `0023`. Os alertas operacionais usam a data corrente. O resumo usa a segunda-feira da semana vigente como referência e pode ser entregue mais tarde na mesma semana se o serviço esteve indisponível.
+
+| Aviso | Critério |
+|---|---|
+| Risco de saldo negativo | Primeiro fechamento de dia negativo por conta ativa, de hoje até seis dias à frente, com saldo realizado e previsões vigentes. O limite bancário é exibido separadamente. |
+| Contas e faturas a vencer | Saldo em aberto de amanhã até três dias à frente. Usa a data programada para a parte programada e o vencimento para o residual. |
+| Orçamento comprometido | Faixas de 90% e 100%, calculadas por competência, categoria e âmbito no mês corrente. |
+| Recebimentos em atraso | Saldo de recebimentos ativos e abertos com data prevista anterior à data corrente. |
+| Fatura com fechamento bloqueado | Da antevéspera ao dia do fechamento previsto, para faturas abertas ou em correção com parcelas previstas ou pendentes. |
+| Resumo semanal | Compara duas semanas completas por competência e âmbito, usando lançamentos e parcelas realizados elegíveis. Mostra gastos líquidos, controláveis, a classificar e até três categorias com aumento. |
+
+O estado dos avisos operacionais evita publicar novamente a mesma condição em dias consecutivos. Uma condição encerrada pode gerar novo aviso quando retornar. Uma mudança relevante pode reabrir o cartão da data corrente, e reprocessamentos sem mudança preservam sua leitura e seu arquivamento. O resumo semanal usa um único cartão por usuário e semana de referência.

@@ -954,6 +954,12 @@ class TokenAcessoApi(TimestampedModel):
 class NotificacaoCentral(TimestampedModel):
     class Tipo(models.TextChoices):
         PREVISAO_DIARIA = "PREVISAO_DIARIA", "Previsao diaria"
+        SALDO_PROJETADO = "SALDO_PROJETADO", "Risco de saldo negativo"
+        VENCIMENTOS_PROXIMOS = "VENCIMENTOS_PROXIMOS", "Contas e faturas a vencer"
+        ORCAMENTO_COMPROMETIDO = "ORCAMENTO_COMPROMETIDO", "Comprometimento do orçamento"
+        RECEBIMENTO_ATRASADO = "RECEBIMENTO_ATRASADO", "Recebimentos em atraso"
+        FECHAMENTO_BLOQUEADO = "FECHAMENTO_BLOQUEADO", "Faturas com fechamento bloqueado"
+        RESUMO_SEMANAL = "RESUMO_SEMANAL", "Resumo semanal de gastos"
 
     usuario = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -1024,6 +1030,23 @@ class ExecucaoCentralNotificacao(TimestampedModel):
 
     def __str__(self):
         return f"{self.get_tipo_display()} - {self.data_referencia:%d/%m/%Y}"
+
+
+class EstadoAlertaNotificacao(TimestampedModel):
+    usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    tipo = models.CharField(max_length=30, choices=NotificacaoCentral.Tipo.choices)
+    assunto = models.CharField(max_length=100)
+    gatilho = models.CharField(max_length=64, blank=True)
+    nivel = models.PositiveSmallIntegerField(default=0)
+    ultima_data_avaliada = models.DateField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["usuario", "tipo", "assunto"],
+                name="uniq_estado_alerta_usuario_tipo_assunto",
+            ),
+        ]
 
 
 class Orcamento(TimestampedModel):
