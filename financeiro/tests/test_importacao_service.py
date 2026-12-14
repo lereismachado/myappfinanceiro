@@ -1722,7 +1722,7 @@ class ImportacaoViewSecurityTests(TestCase):
             {
                 "item_id": item.pk,
                 "data_revisada": "",
-                "valor_revisado": "",
+                "valor_revisado": "-R$ 254,50",
                 "descricao_revisada": "Compra corrigida individualmente",
                 "natureza": NaturezaEvento.DESPESA,
                 "categoria": "",
@@ -1738,8 +1738,10 @@ class ImportacaoViewSecurityTests(TestCase):
         self.assertEqual(resposta.status_code, 200)
         item.refresh_from_db()
         self.assertEqual(item.descricao_revisada, "Compra corrigida individualmente")
+        self.assertEqual(item.valor_revisado, Decimal("-254.50"))
         self.assertEqual(item.observacao, "Alterada individualmente")
         self.assertIsNotNone(item.revisado_em)
+        self.assertContains(self.client.get(f"/importar/{self.lote.pk}/revisao/"), 'value="-R$ 254,50"')
 
     def test_salvar_vinculo_sem_destino_retorna_erro(self):
         item = ItemImportacao.objects.create(

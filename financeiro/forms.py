@@ -32,25 +32,68 @@ from .models import (
 from .services.cartoes_faturas import aviso_ciclo_cartao
 
 
+def normalizar_valor_monetario(valor, *, ponto_decimal=False):
+    if not isinstance(valor, str):
+        return valor
+    valor = valor.strip()
+    if "R$" in valor:
+        moeda = re.fullmatch(
+            r"(?P<sinal_antes>[+-]?)\s*R\$\s*(?P<sinal_depois>[+-]?)"
+            r"(?P<inteiro>[0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+)(?P<fracao>,[0-9]+)?",
+            valor,
+        )
+        if moeda and not (moeda["sinal_antes"] and moeda["sinal_depois"]):
+            sinal = moeda["sinal_antes"] or moeda["sinal_depois"]
+            return sinal + moeda["inteiro"].replace(".", "") + (moeda["fracao"] or "").replace(",", ".")
+        return valor
+    if "," in valor or (not ponto_decimal and re.fullmatch(r"[+-]?[0-9]{1,3}(?:\.[0-9]{3})+", valor)):
+        return valor.replace(".", "").replace(",", ".")
+    return valor
+
+
+def formatar_valor_monetario(valor, *, ponto_decimal=False):
+    if valor in (None, ""):
+        return ""
+    try:
+        numero = Decimal(normalizar_valor_monetario(valor, ponto_decimal=ponto_decimal))
+    except (InvalidOperation, TypeError, ValueError):
+        return valor
+    if not numero.is_finite() or numero.adjusted() >= 255 or numero.as_tuple().exponent < -255:
+        return valor
+    inteiro, _, fracao = format(numero.copy_abs(), ",f").partition(".")
+    sinal = "-" if numero < 0 else ""
+    centavos = fracao.rstrip("0").ljust(2, "0")
+    return f"{sinal}R$ {inteiro.replace(',', '.')},{centavos}"
+
+
+class BRLInput(forms.TextInput):
+    def __init__(self, attrs=None, *, condicional=False):
+        marcador = "data-brl-condicional" if condicional else "data-brl"
+        super().__init__({"inputmode": "decimal", marcador: "", **(attrs or {})})
+
+
+class BRLAdminInput(BRLInput):
+    def format_value(self, value):
+        return formatar_valor_monetario(value, ponto_decimal=True)
+
+    def value_from_datadict(self, data, files, name):
+        return normalizar_valor_monetario(super().value_from_datadict(data, files, name), ponto_decimal=True)
+
+
 class BRLDecimalField(forms.DecimalField):
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("max_digits", 14)
         kwargs.setdefault("decimal_places", 2)
-        kwargs.setdefault("widget", forms.TextInput(attrs={"inputmode": "decimal", "placeholder": "Ex.: 250,00"}))
+        minimo = kwargs.get("min_value")
+        tipo_teclado = "numeric" if minimo is not None and minimo >= 0 else "decimal"
+        kwargs.setdefault("widget", BRLInput({"inputmode": tipo_teclado, "placeholder": "R$ 0,00"}))
         super().__init__(*args, **kwargs)
 
     def prepare_value(self, value):
-        if value in (None, ""):
-            return ""
-        try:
-            return f"{Decimal(value):.2f}".replace(".", ",")
-        except (InvalidOperation, TypeError, ValueError):
-            return value
+        return formatar_valor_monetario(value)
 
     def to_python(self, value):
-        if isinstance(value, str):
-            value = value.strip().replace(".", "").replace(",", ".")
-        return super().to_python(value)
+        return super().to_python(normalizar_valor_monetario(value))
 
 
 class DataBRField(forms.DateField):
@@ -440,7 +483,7 @@ class RegraCategoriaCondicaoForm(forms.ModelForm):
         label="Valor",
         required=False,
         max_length=255,
-        widget=forms.TextInput(attrs={"placeholder": "Informe o valor da condição"}),
+        widget=BRLInput({"placeholder": "Informe o valor da condição", "inputmode": "text"}, condicional=True),
     )
     valor_natureza = forms.ChoiceField(
         label="Tipo",
@@ -467,17 +510,17 @@ class RegraCategoriaCondicaoForm(forms.ModelForm):
         super().__init__(*args, **kwargs)
         self.usuario = usuario
         self.fields["valor"].required = False
+        if self["campo"].value() == RegraCategoriaCondicao.Campo.VALOR:
+            self.fields["valor_texto"].widget.attrs["inputmode"] = "decimal"
         if usuario:
             self.fields["valor_conta"].queryset = Conta.objects.filter(usuario=usuario).order_by("nome", "id")
             self.fields["valor_cartao"].queryset = Cartao.objects.filter(usuario=usuario).order_by("nome", "id")
         if self.instance.pk and not self.is_bound:
             valor = self.instance.valor
-            if self.instance.campo in {
-                RegraCategoriaCondicao.Campo.DESCRICAO,
-                RegraCategoriaCondicao.Campo.OBSERVACAO,
-                RegraCategoriaCondicao.Campo.VALOR,
-            }:
-                self.fields["valor_texto"].initial = valor.replace(".", ",") if self.instance.campo == RegraCategoriaCondicao.Campo.VALOR else valor
+            if self.instance.campo == RegraCategoriaCondicao.Campo.VALOR:
+                self.fields["valor_texto"].initial = formatar_valor_monetario(valor, ponto_decimal=True)
+            elif self.instance.campo in {RegraCategoriaCondicao.Campo.DESCRICAO, RegraCategoriaCondicao.Campo.OBSERVACAO}:
+                self.fields["valor_texto"].initial = valor
             elif self.instance.campo == RegraCategoriaCondicao.Campo.NATUREZA:
                 self.fields["valor_natureza"].initial = valor
             elif self.instance.campo == RegraCategoriaCondicao.Campo.ORIGEM:
@@ -508,9 +551,11 @@ class RegraCategoriaCondicaoForm(forms.ModelForm):
             valor = (cleaned.get("valor_texto") or "").strip()
         elif campo == RegraCategoriaCondicao.Campo.VALOR:
             bruto = (cleaned.get("valor_texto") or "").strip()
-            normalizado = bruto.replace(".", "").replace(",", ".") if "," in bruto else bruto
             try:
-                valor = format(abs(Decimal(normalizado)), "f")
+                numero = Decimal(normalizar_valor_monetario(bruto, ponto_decimal=True))
+                if not numero.is_finite():
+                    raise InvalidOperation
+                valor = format(numero.copy_abs(), "f")
             except (InvalidOperation, ValueError):
                 self.add_error("valor_texto", "Informe um valor monetário válido.")
         elif campo == RegraCategoriaCondicao.Campo.NATUREZA:
@@ -601,9 +646,9 @@ class SugestaoRegraLancamentoForm(forms.Form):
         bruto = (self.cleaned_data.get("valor") or "").strip()
         if not bruto:
             return None
-        normalizado = bruto.replace(".", "").replace(",", ".") if "," in bruto else bruto
         try:
-            return abs(Decimal(normalizado))
+            numero = Decimal(normalizar_valor_monetario(bruto, ponto_decimal=True))
+            return numero.copy_abs() if numero.is_finite() else None
         except (InvalidOperation, TypeError, ValueError):
             return None
 

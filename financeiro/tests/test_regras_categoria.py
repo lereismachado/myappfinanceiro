@@ -152,6 +152,26 @@ class RegraCategoriaCadastroTests(TestCase):
         self.assertRedirects(resposta, reverse("regras_categoria"))
         self.assertEqual(RegraCategoriaCondicao.objects.get().valor, "1234.56")
 
+    def test_edicao_da_regra_preserva_fracao_legada(self):
+        dados = self.dados_regra(**{
+            "condicoes-0-campo": RegraCategoriaCondicao.Campo.VALOR,
+            "condicoes-0-operador": RegraCategoriaCondicao.Operador.MAIOR_IGUAL,
+            "condicoes-0-valor_texto": "12,345",
+        })
+        self.assertRedirects(self.client.post(reverse("regra_categoria_nova"), dados), reverse("regras_categoria"))
+        condicao = RegraCategoriaCondicao.objects.get()
+        url = reverse("regra_categoria_editar", args=(condicao.regra_id,))
+        self.assertContains(self.client.get(url), 'value="R$ 12,345"')
+
+        dados.update({
+            "condicoes-INITIAL_FORMS": "1",
+            "condicoes-0-id": str(condicao.pk),
+            "condicoes-0-valor_texto": "R$ 12,345",
+        })
+        self.assertRedirects(self.client.post(url, dados), reverse("regras_categoria"))
+        condicao.refresh_from_db()
+        self.assertEqual(condicao.valor, "12.345")
+
     def test_bloqueia_resultados_e_referencias_de_outro_usuario(self):
         resposta = self.client.post(
             reverse("regra_categoria_nova"),
@@ -716,6 +736,17 @@ class SugestaoRegraLancamentoManualTests(TestCase):
         self.assertEqual(dados["sugestoes"]["pessoa"], {"id": self.pessoa.pk, "rotulo": "Fornecedor"})
         self.assertEqual(dados["sugestoes"]["ambito"], Ambito.PESSOAL)
         self.assertEqual(dados["sugestoes"]["natureza"], NaturezaEvento.DESPESA)
+
+    def test_endpoint_compara_valor_com_mascara(self):
+        regra = self.criar_regra(
+            "Lançamento de valor exato",
+            ((RegraCategoriaCondicao.Campo.VALOR, RegraCategoriaCondicao.Operador.IGUAL, "254.50"),),
+            categoria=self.categoria,
+        )
+        resposta = self.client.post(reverse("regra_categoria_sugerir_lancamento"), {"valor": "R$ 254,50"})
+
+        self.assertEqual(resposta.status_code, 200)
+        self.assertEqual(resposta.json()["regra"]["id"], regra.pk)
 
     def test_endpoint_bloqueia_referencia_externa_e_natureza_excluida(self):
         conta_externa = Conta.objects.create(usuario=self.outro, nome="Conta externa")

@@ -1,0 +1,120 @@
+<script>
+(() => {
+  const seletorMoeda = 'input[data-brl], input[data-brl-condicional]';
+  const seletorCondicao = 'input[data-brl-condicional]';
+
+  function ehMonetario(campo) {
+    if (!campo?.matches(seletorMoeda)) return false;
+    if (!campo.hasAttribute('data-brl-condicional')) return true;
+    const nome = campo.name.replace(/-valor(?:_texto)?$/, '-campo');
+    return campo.form?.elements.namedItem(nome)?.value === 'VALOR';
+  }
+
+  function campoDaCondicao(seletor) {
+    if (!seletor?.matches('select[name$="-campo"]')) return null;
+    const prefixo = seletor.name.slice(0, -'campo'.length);
+    const campos = seletor.form?.elements;
+    const campo = campos?.namedItem(prefixo + 'valor_texto') || campos?.namedItem(prefixo + 'valor');
+    return campo?.matches(seletorCondicao) ? campo : null;
+  }
+
+  function digitosDe(texto) {
+    return texto.replace(/[^0-9]/g, '');
+  }
+
+  function formatar(digitos, negativo) {
+    if (!digitos) return negativo ? '-' : '';
+    const valor = digitos.replace(/^0+(?=[0-9]{3})/, '').padStart(3, '0');
+    const inteiro = valor.slice(0, -2).replace(/\B(?=(?:[0-9]{3})+$)/g, '.');
+    return `${negativo ? '-' : ''}R$ ${inteiro},${valor.slice(-2)}`;
+  }
+
+  function atualizar(campo, valor, digitosADireita) {
+    if (campo.value === valor) return;
+    campo.value = valor;
+    let cursor = valor.length;
+    for (let restantes = digitosADireita; cursor > 0 && restantes > 0;) {
+      cursor -= 1;
+      if (/[0-9]/.test(valor[cursor])) restantes -= 1;
+    }
+    campo.setSelectionRange(cursor, cursor);
+  }
+
+  function temFracaoLegada(valor) {
+    return /^-?R\$ [0-9.]+,[0-9]{3,}$/.test(valor);
+  }
+
+  function ajustarDigitacao(evento) {
+    const campo = evento.target;
+    if (!ehMonetario(campo) || evento.isComposing) return;
+    const valor = campo.value;
+    const cursor = campo.selectionStart ?? valor.length;
+    const digitos = digitosDe(valor);
+    const apagouUltimoDigito = evento.inputType?.startsWith('delete')
+      && digitos.length <= 2 && !/[1-9]/.test(digitos);
+    const resultado = apagouUltimoDigito ? '' : formatar(digitos, valor.includes('-'));
+    atualizar(campo, resultado, digitosDe(valor.slice(cursor)).length);
+  }
+
+  function lerColagem(texto) {
+    const valor = texto.trim();
+    const negativo = valor.startsWith('-') || /^R\$\s*-/.test(valor);
+    const numero = valor.replace(/^[+-]?\s*R\$\s*/, '').replace(/^[+-]\s*/, '');
+    const brasileiro = /^([0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+)(?:,([0-9]{1,2}))?$/.exec(numero);
+    const decimal = brasileiro || (!valor.includes('R$') && /^([0-9]+)\.([0-9]{1,2})$/.exec(numero));
+    if (!decimal) return null;
+    return formatar(digitosDe(decimal[1]) + (decimal[2] || '').padEnd(2, '0'), negativo);
+  }
+
+  document.addEventListener('paste', (evento) => {
+    const campo = evento.target;
+    if (!ehMonetario(campo) || campo.readOnly || !evento.clipboardData) return;
+    evento.preventDefault();
+    const texto = evento.clipboardData.getData('text/plain').trim();
+    if (/^[+-]?[0-9]+$/.test(texto)) {
+      if (temFracaoLegada(campo.value)) campo.select();
+      campo.setRangeText(texto, campo.selectionStart, campo.selectionEnd, 'end');
+    } else {
+      const valor = lerColagem(texto);
+      if (valor === null) return;
+      atualizar(campo, valor, 0);
+    }
+    campo.dispatchEvent(new Event('input', {bubbles: true}));
+  });
+
+  document.addEventListener('beforeinput', (evento) => {
+    const campo = evento.target;
+    if (!ehMonetario(campo) || !evento.cancelable || evento.isComposing) return;
+    const {value: valor, selectionStart: inicio, selectionEnd: fim} = campo;
+    // Uma condição antiga pode ter frações de centavo. Só formate após substituir o valor.
+    if (temFracaoLegada(valor) && (inicio !== 0 || fim !== valor.length)) {
+      evento.preventDefault();
+      campo.select();
+      return;
+    }
+    if (inicio !== fim || !['deleteContentBackward', 'deleteContentForward'].includes(evento.inputType)) return;
+    const paraTras = evento.inputType === 'deleteContentBackward';
+    const adjacente = valor[paraTras ? inicio - 1 : inicio];
+    if (adjacente !== '.' && adjacente !== ',') return;
+    evento.preventDefault();
+    const indice = paraTras ? inicio - 2 : inicio + 1;
+    campo.setRangeText('', indice, indice + 1, 'start');
+    campo.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: evento.inputType}));
+  });
+
+  document.addEventListener('input', ajustarDigitacao);
+  document.addEventListener('compositionend', ajustarDigitacao);
+
+  document.addEventListener('focus', (evento) => {
+    if (ehMonetario(evento.target) && temFracaoLegada(evento.target.value)) evento.target.select();
+  }, true);
+
+  document.addEventListener('change', (evento) => {
+    const campo = campoDaCondicao(evento.target);
+    if (!campo) return;
+    const modo = ehMonetario(campo) ? 'decimal' : 'text';
+    if (campo.inputMode !== modo) campo.value = '';
+    campo.inputMode = modo;
+  });
+})();
+</script>

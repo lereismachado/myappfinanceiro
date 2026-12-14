@@ -899,6 +899,18 @@ class LancamentosViewTests(TestCase):
         for nome, valor in filtros.items():
             self.assertEqual(parametros.get(nome), [str(valor)], nome)
 
+    def test_grava_valor_com_mascara_e_reabre_com_o_mesmo_valor(self):
+        resposta = self.client.post(
+            reverse("evento_novo"),
+            self.dados_post(valor="R$ 254,50"),
+            HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+        )
+
+        self.assertEqual(resposta.status_code, 302)
+        evento = EventoFinanceiro.objects.get(descricao="Despesa manual")
+        self.assertEqual(evento.valor, Decimal("254.50"))
+        self.assertContains(self.client.get(reverse("evento_editar", args=(evento.pk,))), 'value="R$ 254,50"')
+
     def test_novo_lancamento_preserva_periodo_e_filtros_informados(self):
         filtros = {
             "period": "2026-11",
@@ -1562,7 +1574,7 @@ class LancamentosViewTests(TestCase):
         self.assertContains(resposta, "Selecione a conta")
         self.assertContains(resposta, "Selecione o cartão")
         self.assertContains(resposta, "A classificar")
-        self.assertContains(resposta, 'placeholder="Ex.: 250,00"')
+        self.assertContains(resposta, 'placeholder="R$ 0,00"')
         self.assertNotContains(resposta, "---------")
         self.assertNotContains(resposta, "Descrição:</label>")
         self.assertContains(resposta, "Vencimento (para previsão)")
