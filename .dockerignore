@@ -11,4 +11,4 @@ _arquivos
 Dockerfile
 docker-compose*.yml
 README*.md
-diagnostico-e-projeto-financeiro.md
+docs/historico/diagnostico-e-projeto-financeiro.md

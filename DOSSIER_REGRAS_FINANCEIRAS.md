@@ -1,8 +1,8 @@
 # Dossiê de Regras Financeiras
 
-**Versão da análise:** 19/10/2026
-**Escopo:** retrato do código atual e registro das regras implementadas em dashboard, importação OFX/planilha, lançamentos, cartões, faturas e PWA.
-**Status da validação:** análise estática complementada por `manage.py check`, 258 testes Django aprovados no ambiente virtual e consulta das migrations aplicadas. A seção 22 registra os resultados e as verificações de navegador, Docker e produção que continuam pendentes.
+**Revisão documental** — 13/12/2026, com base no commit `79f799b`.
+**Escopo** — Visão Geral, orçamentos, importações, lançamentos, cartões, faturas, categorização, API de previsões, notificações e PWA.
+**Validação desta revisão** — leitura do código, templates, migrações e testes existentes. As execuções registradas em outubro permanecem no histórico da seção 22.
 
 ## 1. Objetivo do documento
 
@@ -43,6 +43,10 @@ Não há uma camada `repository` nomeada; as consultas são feitas diretamente n
 | Parcelas | `financeiro/services/cartoes_faturas.py`, `financeiro/services/parcelas_futuras.py` |
 | Previsões e baixa | `financeiro/models.py` (`Titulo`, `Liquidacao`), `financeiro/services/titulos.py`, `financeiro/services/fechamento_faturas.py` |
 | Classificação | `Categoria`, `RateioCategoria`, `RegraCategoria`, `financeiro/forms.py` |
+| Orçamentos | `financeiro/services/orcamentos.py`, `financeiro/views.py`, `templates/financeiro/dashboard.html` |
+| Cobertura dos gastos | `financeiro/services/cobertura_credito.py`, `financeiro/services/detalhamento_dashboard.py` |
+| Integrações e previsões | `financeiro/api_views.py`, `financeiro/services/tokens_api.py`, `financeiro/services/previsoes.py` |
+| Central de notificações | `financeiro/services/notificacoes.py`, comando `executar_central_notificacoes`, serviço `notificacoes` do Compose |
 | PWA | `my_financeiro/pwa.py`, `pwa/service-worker.js`, `templates/pwa/` |
 
 ## 3. Modelo de dados
@@ -51,7 +55,7 @@ Não há uma camada `repository` nomeada; as consultas são feitas diretamente n
 
 | Entidade | Finalidade e relações |
 |---|---|
-| `Conta` | Conta corrente, poupança, carteira ou pagamento; pertence ao usuário; possui saldo inicial/data e limite de crédito. |
+| `Conta` | Conta corrente, poupança, carteira ou pagamento. Pertence ao usuário, possui saldo inicial, data de referência, limite de crédito e a opção `nao_compoe_dashboard`. |
 | `Cartao` | Cartão de crédito; possui conta de pagamento padrão, limite, identificador externo, dia de fechamento e vencimento. |
 | `Categoria` | Classifica receita, despesa ou transferência; pode ter pai, natureza, essencialidade e `computa_resultado`. |
 | `Pessoa` | Beneficiário/pagador; nome único por usuário. |
@@ -73,8 +77,10 @@ Não há uma camada `repository` nomeada; as consultas são feitas diretamente n
 | `Importacao` | Lote OFX ou planilha, hash, adaptador, origem, destino, ciclo, período, saldo e totais. |
 | `ItemImportacao` | Registro OFX ou de planilha normalizado, com conteúdo original, chave de conciliação, campos revisados, observação, ação, `revisado_em` e vínculos possíveis. |
 | `VinculoTituloImportacao` | Reserva persistida de um título na conciliação manual múltipla de um item OFX de conta; registra o valor reservado e a liquidação efetivada na confirmação. |
-| `RegraCategoria` | Regra textual para sugerir categoria, pessoa e âmbito durante importação. |
-| `Orcamento` | Limite mensal por categoria e âmbito. Não há indicador de orçamento identificado no dashboard atual. |
+| `RegraCategoria` / `RegraCategoriaCondicao` | Regra de categorização com prioridade, condições, operadores e combinador. O motor mantém compatibilidade com as regras legadas. |
+| `Orcamento` | Limite mensal por categoria e âmbito, usado na tela de Orçamentos e no quadro de realizado e comprometimento da Visão Geral. |
+| `TokenAcessoApi` | Token de integração por usuário, com prefixo, hash do segredo, indicação de revogação e registro de último uso. |
+| `NotificacaoCentral` / `ExecucaoCentralNotificacao` | Notificação por usuário, tipo e data de referência. A execução é registrada por tipo e data, com estado e tentativas. |
 
 ### Enums principais
 
@@ -113,9 +119,9 @@ Em `financeiro/services/lancamentos.py`, `_valor_assinado` usa:
 6. Transações carregam identificador/FITID, data, valor, descrição, tipo e documento.
 7. `ContaOFXAdapter` e `CartaoOFXAdapter` validam a origem selecionada.
 8. `criar_itens` cria `ItemImportacao` e preserva `registro_original`.
-9. `natureza_sugerida` define uma natureza inicial; `RegraCategoria` tem precedência para sugerir categoria, pessoa e âmbito.
-10. Itens que continuarão como novos lançamentos também podem receber categoria e âmbito sugeridos pelo histórico recente.
-11. `_conciliar_item` verifica reimportações confirmadas, pagamentos de fatura e a regra estrita de pré-vínculo.
+9. `natureza_sugerida` define a natureza inicial do item.
+10. `_conciliar_item` verifica reimportações confirmadas, pagamentos de fatura e a regra estrita de pré-vínculo.
+11. Para itens novos que continuam com a ação de criar, o motor aplica as regras de categorização elegíveis e usa o histórico recente para complementar categoria e âmbito.
 12. O usuário pode manter, remover ou substituir a sugestão, procurar outro destino ou mudar a ação para criar/ignorar.
 13. `confirmar_importacao` revalida os vínculos e executa a criação/vinculação em transação; ao final recalcula faturas e saldos. Uma falha reverte a confirmação e mantém o lote em revisão.
 
@@ -125,7 +131,7 @@ Em `financeiro/services/lancamentos.py`, `_valor_assinado` usa:
 
 ### Conta versus cartão
 
-- **Conta:** preserva o sinal do valor e cria `MovimentoConta`; débitos são negativos.
+- **Conta** — preserva o sinal do movimento. Para operações comuns, débito é `DESPESA` e crédito é `RECEITA`. O motor de categorização mantém essa natureza, inclusive em regras de PIX. A identificação de pagamento de fatura tem tratamento próprio.
 - **Cartão:** usa o ciclo informado no upload, identifica parcela por padrão `N/M` ou `N DE M` na descrição e cria/vincula parcelas. Quando existe `dia_fechamento`, a data da compra é comparada ao ciclo informado apenas para emitir aviso; o ciclo não é alterado automaticamente.
 - **Bancos:** não há adaptadores específicos por instituição; há parser genérico e fallback tolerante.
 
@@ -142,7 +148,7 @@ Em `financeiro/services/lancamentos.py`, `_valor_assinado` usa:
 1. Se todos os registros anteriores possuem a mesma data, o mesmo valor e apontam para o mesmo resultado financeiro, o novo item fica `CONCILIADO` e reutiliza evento, movimento, título(s), parcela, evidência e classificação.
 2. Se existe exatamente um registro anterior e a data ou o valor mudou, o item fica `DIVERGENTE`.
 3. Se existem múltiplos registros anteriores e eles não satisfazem simultaneamente a igualdade de data/valor e de destino, o item fica `PENDENTE` e exige revisão.
-4. Um destino novo sugerido por data e valor nunca recebe o tratamento de uma reimportação confirmada: permanece pendente até revisão humana.
+4. Um pré-vínculo novo sugerido por data e valor permanece pendente até a revisão humana. O reconhecimento de um pagamento de fatura com evidência existente segue um fluxo próprio, descrito na seção 7.
 5. Movimentos e parcelas consumidos por outra chave confirmada não são reutilizados silenciosamente.
 
 O `hash_arquivo` identifica o conteúdo do lote para auditoria, mas não é único no modelo atual. A migration `0002_importacao_ofx_completa` removeu a constraint `uniq_importacao_usuario_hash` e manteve um índice por usuário/hash. Assim, o mesmo arquivo pode gerar um novo lote de auditoria, enquanto as chaves dos itens impedem a duplicação financeira.
@@ -187,7 +193,9 @@ Resultados:
 - mais de um destino exato: `VINCULAR/PENDENTE`, sem escolha automática;
 - nenhum destino exato: `CRIAR/NOVO` pré-selecionado.
 
-A pré-seleção permanece editável. Somente uma reimportação anteriormente confirmada pode ser marcada automaticamente como conciliada. Na confirmação, o destino é revalidado; parcela realizada, fatura fechada ou destino consumido fazem a confirmação falhar sem criar duplicidade.
+A pré-seleção permanece editável. A confirmação revalida o destino e rejeita, por exemplo, parcela já realizada, fatura fechada ou destino consumido em outro vínculo.
+
+O status `CONCILIADO` de um item durante a revisão indica que o destino já está identificado. Ele pode resultar de reimportação, de seleção manual ou do reconhecimento de um pagamento de fatura com evidência existente. A baixa, a realização de uma parcela prevista e as demais gravações financeiras pendentes acontecem ao confirmar o lote.
 
 ### Busca manual
 
@@ -215,7 +223,13 @@ Na reimportação pelo mesmo FITID/chave, os títulos e liquidações já concil
 
 A sugestão histórica é aplicada somente a itens `NOVO/CRIAR`. Para conta, examina movimentos realizados do mês-calendário anterior; para cartão, parcelas realizadas do ciclo anterior do mesmo cartão. Pagamentos de fatura, transferências e estornos são excluídos dessa inferência.
 
-O sistema pode sugerir categoria quando ela está vazia e âmbito quando ele não foi informado explicitamente. Uma `RegraCategoria` ativa e os valores fornecidos na planilha têm precedência. Descrição e valor exatos podem gerar sugestão quando a classificação histórica é inequívoca; nos demais casos é necessário um vencedor repetido, sem empate. Histórico dividido ou ambíguo não preenche o item. Essa regra reutiliza o schema existente e não exige migration.
+O sistema pode sugerir categoria quando ela está vazia e âmbito quando ele não foi informado explicitamente. Valores fornecidos na planilha são preservados pelo motor. As regras ativas são avaliadas antes do histórico. Descrição e valor exatos podem gerar sugestão quando a classificação histórica é inequívoca. Nos demais casos, é necessário um vencedor repetido, sem empate.
+
+### Regras cadastradas e categoria do vínculo
+
+O cadastro **Regras de categorização** permite criar, editar, duplicar e ativar ou inativar regras. O motor avalia condições com operadores de texto, valor e opções cadastradas, combina as condições conforme a configuração da regra e usa sua prioridade. Regras legadas continuam disponíveis para compatibilidade. Em OFX de conta, a natureza inicial é protegida durante a classificação. Categoria, pessoa e âmbito podem ser sugeridos conforme as regras do fluxo.
+
+A categoria do destino vinculado preenche uma sugestão na revisão. Quando há vários títulos, a sugestão exige uma categoria única em comum. O usuário pode manter a categoria, escolher outra ou deixar **A classificar**. A confirmação aplica a categoria revisada à parcela ou aos eventos que o vínculo permite reclassificar. Ao substituir a categoria de um evento, o serviço recria o rateio com o valor integral na categoria escolhida. Se a categoria revisada estiver vazia e diferir da classificação atual, o serviço pode remover o rateio, conforme o destino. Essa revisão não altera o destino financeiro do item.
 
 ### Proteção de itens revisados
 
@@ -228,7 +242,7 @@ O sistema pode sugerir categoria quando ela está vazia e âmbito quando ele nã
 ### Eventos e parcelas
 
 - `REALIZADO`: entra no saldo de conta quando há movimento; entra na análise do dashboard quando natureza/categoria permitem.
-- `PREVISTO`: gera `Titulo` quando aplicável; não cria movimento efetivo. Parcela prevista não entra na fatura confirmada, mas entra na composição projetada da fatura.
+- `PREVISTO`: gera `Titulo` quando aplicável, sem movimento efetivo. Uma parcela prevista entra na fatura projetada e pode compor a análise por competência quando vence no recorte.
 - `PENDENTE`: existe como enum e bloqueia fechamento quando usado em parcela; não foi identificado fluxo completo de transição para evento de conta.
 - `CANCELADO`: não compõe os totais confirmado ou projetado da fatura; permanece disponível para rastreabilidade da operação.
 
@@ -242,17 +256,17 @@ Fatura começa `ABERTA`, vai a `FECHADA` no fechamento, `PARCIAL` após baixa/tr
 
 O sistema usa a string `AAAA-MM` como ciclo. `proximo_ciclo` soma meses por índice calendário e continua sendo usado para as parcelas seguintes. O ciclo inicial continua sendo informado pelo usuário.
 
-**IMPLEMENTADO:** `Fatura.ciclo` representa o mês esperado de vencimento/pagamento. `aviso_ciclo_cartao` usa primeiro o vencimento, quando informado; nesse caso, o mês do vencimento é o ciclo esperado. Sem vencimento, usa a data da compra e `Cartao.dia_fechamento`: compra até o fechamento, inclusive, sugere o mês seguinte; compra posterior sugere dois meses à frente. Sem vencimento e sem dia de fechamento, não há aviso por falta de referência segura. Em item parcelado de OFX ou planilha, a estimativa derivada da compra é deslocada em `N - 1` meses para a parcela `N/M`; vencimento próprio de parcela não recebe novo deslocamento. A divergência apenas informa o usuário, preserva o ciclo informado e não bloqueia gravação ou confirmação.
+**IMPLEMENTADO** — `Fatura.ciclo` representa o mês esperado de vencimento ou pagamento. `aviso_ciclo_cartao` usa primeiro o mês do vencimento explícito. Sem essa referência, usa os dias cadastrados de fechamento e vencimento. Uma compra até o fechamento, inclusive, pertence ao fechamento daquele mês. Uma compra posterior usa o fechamento do mês seguinte. Se o vencimento daquele mês for posterior ao fechamento aplicável, esse é o mês esperado. Se o vencimento for no mesmo dia ou antes do fechamento, o ciclo esperado avança mais um mês.
 
-Exemplos com fechamento no dia 25: compra em 01/09/2026 sugere ciclo `10/2026`; compra em 19/06/2026 na parcela 4/5 sugere `10/2026`; compra em 08/10/2026 sugere `11/2026`; compra em 27/10/2026 sugere `12/2026`; compra em 08/10/2026 com vencimento em 11/11/2026 sugere `11/2026`.
+Por exemplo, uma compra de 22/10/2026 em cartão com fechamento no dia 1 e vencimento no dia 9 sugere `11/2026`. Para a parcela 2/2 do mesmo exemplo, a estimativa pela data da compra sugere `12/2026`. O deslocamento de `N - 1` meses se aplica quando a estimativa usa a data da compra e há uma parcela `N/M`. Com vencimento explícito, vale o mês do próprio vencimento.
 
-Virada de ano é tratada pela soma de meses. Não há tratamento especial para fim de semana, feriado, fechamento em dia inexistente ou ajuste bancário, pois essas regras não fazem parte do escopo implementado.
+O aviso preserva o ciclo informado e permite gravar ou confirmar. Sem vencimento explícito e sem referência de fechamento, o aviso não é emitido. Os cálculos limitam dias inexistentes ao último dia do mês, com suporte à virada de ano. Ajustes por fim de semana, feriado ou calendário bancário estão fora do cálculo.
 
 ### Parcelamento
 
-`criar_compra_cartao` cria um `EventoFinanceiro`, uma `CompraCartao` pai e N `ParcelaCartao`, uma em cada ciclo. O valor é distribuído em centavos: quociente mais um centavo nas primeiras parcelas quando há resto. A primeira parcela recebe a situação informada; as demais começam `PREVISTO`.
+`criar_compra_cartao` cria um `EventoFinanceiro`, uma `CompraCartao` e N parcelas, uma em cada ciclo. No cadastro manual, divide o total em centavos e distribui o resto entre as primeiras parcelas. A primeira parcela recebe a situação informada e as demais começam `PREVISTO`. Na importação de planilha, a mesma rotina recebe o valor unitário e o repete em cada parcela, conforme a seção 31.
 
-Os vencimentos são calculados por `_somar_meses`, preservando o dia limitado ao último dia do mês. A edição altera somente a parcela selecionada; não há rotina identificada para editar todas as parcelas em lote. Exclusão pela view é da parcela/evento conforme o fluxo da view; não foi identificada uma regra documentada de exclusão em cascata de toda a compra.
+Na criação, `resolver_vencimento_fatura` usa o vencimento da fatura de cada ciclo. Se ele estiver ausente, calcula a data pelo ciclo e pelo dia de vencimento do cartão, limitado ao último dia do mês. A edição de parcela é individual. O fluxo de exclusão depende da origem do lançamento e do vínculo com a fatura.
 
 **IMPLEMENTADO:** OFX de cartão reconhece parcela efetiva e pode conciliá-la com parcela prevista. Divergência de valor é rejeitada na validação automática, ficando para revisão.
 
@@ -270,6 +284,8 @@ Na apresentação, `financeiro/services/cartoes_faturas.py::calcular_totais_parc
 
 Fechamento exige que não existam parcelas `PREVISTO`/`PENDENTE`, cria snapshot e um único `Titulo` a pagar vinculado à fatura. Pagamento parcial é suportado por `Liquidacao`, `saldo_aberto` e status `PARCIAL`. Saldo aberto pode ser transportado para outra fatura do mesmo cartão, mediante ação explícita ou identificação de “saldo anterior” no OFX.
 
+A tela de faturas diferencia os itens confirmados, previstos, pendentes e cancelados. Quando existem itens que impedem o fechamento, sinaliza as pendências e explica o bloqueio da ação.
+
 **IMPLEMENTADO:** não foi identificada duplicação de despesa no fechamento; o pagamento é obrigação/liquidação e saída de conta. A alteração de apresentação não altera `Fatura.total`, `Fatura.total_exigido`, `Titulo.saldo_aberto` ou o fluxo de pagamento.
 
 ## 10. Pagamento de fatura: resultado versus caixa
@@ -278,17 +294,17 @@ O fluxo é:
 
 `compra cartão → parcela/fatura → fechamento → título a pagar → movimento negativo na conta → liquidação`.
 
-O pagamento manual cria evento `PAGAMENTO_FATURA` e movimento negativo. O dashboard exclui `PAGAMENTO_FATURA` e `TRANSFERENCIA` da análise de resultado em `_adicionar_linha_analitica`, mas o movimento continua no fluxo e no saldo da conta.
+O pagamento manual cria evento `PAGAMENTO_FATURA` e movimento negativo. Na Visão Geral, `_criar_contribuicao_analitica` exclui `PAGAMENTO_FATURA` e `TRANSFERENCIA` do resultado. O movimento continua no fluxo e no saldo da conta.
 
 **IMPLEMENTADO:** essa é a regra equivalente a `computaResultado = false` para pagamento de fatura, embora a categoria possa existir com esse campo falso. A exclusão do dashboard é pela natureza, portanto protege o caso mesmo se a categoria estiver ausente.
 
-**DIVERGÊNCIA/PONTO DE ATENÇÃO:** outras telas/consultas que não usam `_adicionar_linha_analitica` devem ser auditadas antes de afirmar que toda a aplicação exclui pagamentos do resultado. A listagem de lançamentos exclui parcelas de pagamento de fatura, mas mostra movimentos de conta.
+A listagem de lançamentos apresenta os movimentos de conta de pagamento de fatura e exclui itens de cartão dessa natureza. Cada indicador deve ser interpretado pela sua base de cálculo.
 
 ## 11. Categorias e `computa_resultado`
 
 Categoria possui tipo (`DESPESA`, `RECEITA`, `TRANSFERENCIA`), natureza (`PESSOAL`, `EMPRESARIAL`, `AMBOS`), essencialidade e `computa_resultado`.
 
-No dashboard, se uma categoria existe e `computa_resultado=False`, o rateio é descartado da análise. Sem categoria, o valor entra na análise quando o filtro de natureza é `all`, como “A classificar”. Categorias filhas são agrupadas pela categoria superior para gastos por categoria; essencialidade e natureza usam a categoria do rateio.
+Na análise que compõe o resultado, um rateio com `computa_resultado=False` fica de fora. As despesas dessas categorias aparecem em visão consultiva, com detalhamento próprio e total separado na matriz mensal. Sem categoria, o valor pode entrar na análise como **A classificar** quando o filtro de natureza é `all`. Categorias filhas são agrupadas pela superior nos gastos por categoria. Essencialidade e natureza usam a categoria do rateio.
 
 **IMPLEMENTADO:** `computa_resultado` controla receitas, despesas, créditos e resultado analítico. Categorias não computáveis não são somadas nesses indicadores.
 
@@ -298,7 +314,7 @@ No dashboard, se uma categoria existe e `computa_resultado=False`, o rateio é d
 
 | Conceito | Base atual |
 |---|---|
-| Resultado | Movimentos realizados de conta + parcelas cujo vencimento está no intervalo selecionado, excluindo pagamento de fatura/transferência e categorias sem `computa_resultado`; fórmula apresentada como `receitas - despesas líquidas`. |
+| Resultado | Receitas menos despesas líquidas. Usa movimentos realizados de conta pela data do evento e, no cartão, parcelas mensais por competência ou o valor integral pela data da compra. Pode incluir títulos previstos elegíveis de conta quando a opção é ativada. Exclui pagamentos de fatura, transferências e categorias fora do resultado. |
 | Fluxo de caixa | Movimentos realizados de conta por sinal; entradas positivas e saídas negativas, incluindo pagamento de fatura e demais movimentos. |
 | Saldo atual | Saldo inicial + movimentos realizados até o fim do período. Usa `SaldoContaPeriodo` quando disponível. |
 | Projeção | Saldo atual + títulos a receber previstos - títulos a pagar previstos, incluindo programação residual. |
@@ -306,27 +322,38 @@ No dashboard, se uma categoria existe e `computa_resultado=False`, o rateio é d
 
 ## 13. Composição dos indicadores do Dashboard
 
-A Visão Geral é produzida por `financeiro/services/dashboard.py::consultar_dashboard`, chamado por `financeiro/views.py::dashboard`. O intervalo principal é inclusivo e usa `date_from` e `date_to`, aceitando `DD/MM/AAAA` e ISO. Sem intervalo válido, usa o mês corrente; `period=AAAA-MM` permanece por compatibilidade. Intervalos parciais são comparados ao período imediatamente anterior de igual duração, enquanto meses completos usam o mês anterior. A evolução termina no mês da data final selecionada.
+A Visão Geral é produzida por `financeiro/services/dashboard.py::consultar_dashboard`, chamado por `financeiro/views.py::dashboard`. O intervalo principal é inclusivo e usa `date_from` e `date_to`, aceitando `DD/MM/AAAA` e ISO. O mês corrente é o padrão e `period=AAAA-MM` permanece por compatibilidade. A evolução termina no mês da data final selecionada.
+
+### Base da análise e previsões de conta
+
+- **Competência financeira** (`analysis_basis=competence`, padrão) — no cartão, reconhece as parcelas pelo vencimento no intervalo. A consulta analítica não impõe a situação `REALIZADO`. Parcelas previstas, pendentes e canceladas ainda presentes no recorte podem contribuir, conforme a natureza e a categoria. O indicador de fatura confirmada aplica um filtro próprio por situação. Na conta, a competência usa a data do evento.
+- **Data da compra** (`analysis_basis=purchase`) — no cartão, reconhece o valor integral da compra pela data original, sem repetir a compra a cada parcela. Quando o total é estimado, o detalhamento indica a estimativa. A conta continua sendo analisada pela data do evento.
+- **Previsões de conta** (`include_account_forecasts=1`) — inclui na análise os títulos ativos e abertos com saldo positivo, vinculados a um evento `PREVISTO` e às contas do recorte. O intervalo usa a data do lançamento do evento. Quando há rateios, a contribuição distribui o saldo aberto proporcionalmente. A opção vem desativada. Saldo atual e caixa realizado seguem os movimentos efetivos.
+
+Os pontos de atenção e comparações de resumo usam o intervalo imediatamente anterior de mesma duração para períodos parciais e o mês anterior para um mês completo. O painel **Comparativo de receitas e despesas** recua o intervalo selecionado em um mês-calendário. Na base por compra, o painel é apresentado como **Receitas versus gastos assumidos**.
 
 | Indicador | Fonte e fórmula | Previsto | Filtros |
 |---|---|---|---|
-| Receitas | `_analisar_dados`; eventos/parcelas `RECEITA`, valor absoluto. | Não | intervalo, conta/cartão/origem/natureza e categoria computável. |
-| Despesas | Despesas brutas menos estornos elegíveis de despesas; `resumo.despesas` representa o valor líquido. | Não | mesmos filtros. |
-| Créditos analíticos | Acumulador interno de estornos com categoria do tipo `DESPESA` e `computa_resultado=True`; estorno sem categoria elegível não reduz a análise. | Não | mesmos filtros. |
-| Resultado | `receitas - despesas líquidas`. | Não | mesmos filtros. |
+| Receitas | Contribuições com natureza `RECEITA`, em valor absoluto. | Conforme as fontes da base da análise. | intervalo, conta, cartão, origem, natureza, base da análise e categoria computável. |
+| Despesas | Despesas brutas menos estornos elegíveis de despesas. `resumo.despesas` representa o valor líquido. | Conforme as fontes da base da análise. | mesmos filtros. |
+| Créditos analíticos | Estornos com categoria do tipo `DESPESA` e `computa_resultado=True`. | Conforme as fontes da base da análise. | mesmos filtros. |
+| Resultado | `receitas - despesas líquidas`. | Conforme as fontes da base da análise. | mesmos filtros. |
 | Entradas/Saídas | `_fluxo_movimentos` sobre `MovimentoConta` realizado; sinal do movimento. | Não | período e conta; selecionar somente um cartão não restringe as contas nem o caixa. |
 | Saldo atual | `_saldo_contas`/`saldo_conta_ate`; saldo inicial + movimentos até `fim`. | Não | contas selecionadas. |
 | Saldo projetado | saldo atual + recebimentos previstos - saídas previstas. | Sim | contas e período de previsão. |
 | Fatura confirmada | `calcular_totais_parcelas` sobre parcelas cujo vencimento está no intervalo selecionado; somente `REALIZADO`, com cancelados e pagamentos de fatura excluídos e créditos reduzindo o valor. | Não | cartão e intervalo de vencimento. |
 | Fatura projetada | `calcular_totais_parcelas` sobre parcelas do mesmo recorte com situação `REALIZADO`, `PREVISTO` ou `PENDENTE`, com a mesma exclusão de cancelados/pagamentos e abatimento de créditos. `faturaAtual` permanece compatível e representa este valor. | Sim | cartão e intervalo de vencimento. |
-| Gastos por categoria | categorias superiores; percentuais sobre despesas líquidas positivas. | Não | `computa_resultado`, intervalo, origem, natureza. |
-| Composição por essencialidade | soma por `ESSENCIAL`, `NECESSARIO_VARIAVEL`, `PROFISSIONAL`, `ESTILO_VIDA`, `SUPERFLUO`, `FINANCEIRO`. | Não | mesmos filtros. |
-| Distribuição por natureza | soma `PESSOAL`, `EMPRESARIAL`, `AMBOS`. | Não | mesmos filtros. |
-| Gastos controláveis | soma `ESTILO_VIDA + SUPERFLUO`; percentual sobre despesas líquidas. | Não | mesmos filtros. |
-| Simulador | primeiros 10 gastos positivos por categoria; 20% mensal e 2,40 vezes anual. | Não | depende das categorias atuais. |
+| Gastos por categoria | Categorias superiores, com percentuais sobre despesas líquidas positivas. Despesas fora do resultado têm aba consultiva. | Conforme a análise. | Categoria computável ou consultiva, intervalo, origem, natureza e base da análise. |
+| Composição por essencialidade | Soma por `ESSENCIAL`, `NECESSARIO_VARIAVEL`, `PROFISSIONAL`, `ESTILO_VIDA`, `SUPERFLUO`, `FINANCEIRO`. | Conforme a análise. | mesmos filtros da análise computável. |
+| Distribuição por natureza | Soma `PESSOAL`, `EMPRESARIAL`, `AMBOS`. | Conforme a análise. | mesmos filtros da análise computável. |
+| Gastos controláveis | Soma `ESTILO_VIDA + SUPERFLUO` e percentual sobre despesas líquidas. | Conforme a análise. | mesmos filtros da análise computável. |
+| Simulador | Primeiros 10 gastos positivos por categoria, com cenário inicial de 20% de economia mensal e projeção anual. | Conforme a análise. | depende das categorias atuais. |
 | Compromissos | títulos ativos com saldo aberto nos próximos 7/30 dias. | Sim | contas e datas correntes. |
-| Pontos de atenção | aumento de categoria ≥20%, controláveis ≥30% das despesas e termos juros/tarifa/taxa/encargo. | Não | compara período anterior. |
-| Evolução | seis ciclos terminando no selecionado; receita, despesa e resultado. | Não | mesmos filtros. |
+| Pontos de atenção | Alertas de orçamento e sinais da análise, como aumento de categoria, proporção de controláveis e encargos. | Conforme o indicador de origem. | orçamento do mês e comparação com o período anterior. |
+| Evolução | Seis ciclos de receita, despesa e resultado, terminando no mês de referência. | Conforme a análise. | mesmos filtros da análise computável. |
+| Matriz mensal por categoria | Doze meses até o mês de referência, com categorias e subcategorias, variações mensais e totais computável, consultivo e analisado. | Conforme a análise. | contexto dos filtros e base da análise. |
+| Cobertura dos gastos do mês | Compara receitas com saídas e obrigações de conta e com o valor integral das compras de cartão. Apura cobertura pela renda e com saldo inicial, além da primeira dependência e do déficit máximo. | Separa realizados e previstos segundo a regra própria do indicador. | Recorte da Visão Geral e data da compra para o cartão. |
+| Orçamento do mês | Limite, realizado, comprometimento e alertas por categoria no mês completo da data final. | Usa as contribuições de cartão da base escolhida. As previsões de conta não entram. | Base da análise e composição das contas da Visão Geral. |
 | Limite de cartão | Faturas abertas usam parcelas válidas, créditos/estornos, transportes do destino e estimativas futuras; fechadas, parciais ou em correção usam saldo aberto de título ativo, positivo e não liquidado. Faturas pagas e títulos liquidados/inativos não comprometem limite. | Sim | cartões filtrados; mês corrente como ciclo base, independentemente do intervalo principal. |
 
 ### Observações do dashboard
@@ -340,10 +367,22 @@ A Visão Geral é produzida por `financeiro/services/dashboard.py::consultar_das
 - A mesma despesa líquida alimenta KPIs, categorias, essencialidade, natureza, gastos controláveis, percentuais, comparação, evolução e detalhamento. Fluxo de caixa, saldo, fatura e limite preservam suas bases próprias.
 - No limite, estimativas já materializadas são eliminadas pela chave `(compra_id, numero)`. O percentual financeiro pode exceder 100%, mas a largura visual da barra é limitada a 100%.
 - O painel de posição por conta calcula seu saldo atual até a data de hoje, mesmo quando o intervalo principal é histórico. Suas previsões usam o fim do intervalo selecionado como horizonte; o limite de cartão permanece ancorado no mês corrente.
+- A opção `Conta.nao_compoe_dashboard` retira a conta da seleção e dos cálculos de conta da Visão Geral, inclusive no realizado do quadro de orçamento desse painel. Cartões seguem as regras próprias do filtro e da conta padrão de pagamento. A conta continua disponível nos cadastros e fluxos de lançamentos e importações.
+- Na listagem de contas, o saldo atual é apurado até hoje e a projeção usa o fim do mês corrente. A listagem de cartões apresenta indicadores de limite do ciclo atual.
+
+### Orçamentos
+
+A tela **Orçamentos** cadastra limites por mês, categoria e âmbito, mostra o valor apresentado como realizado e oferece clonagem entre meses e importação de despesas do período como ponto de partida para o orçamento. O cálculo dessa tela usa competência financeira. A clonagem e a importação oferecem prévia e dois modos. O modo completo substitui os orçamentos do mês de destino. O modo parcial preserva os existentes e cria as combinações de categoria e âmbito que faltam.
+
+O quadro **Orçamento do mês** na Visão Geral usa o mês completo da data final, mesmo com um intervalo parcial. O valor apresentado como realizado de cartão usa as contribuições da base escolhida, com as regras de elegibilidade descritas acima. Na conta, usa movimentos realizados pela data do lançamento. Os filtros de conta, cartão, origem, natureza e inclusão de previsões usados na análise principal não alteram esse quadro. A opção de composição da conta é aplicada nesse contexto. Os links de detalhamento preservam a base escolhida.
+
+### Cobertura dos gastos do mês
+
+A cobertura usa o valor integral das compras elegíveis no cartão pela data original, inclusive se parceladas ou cobradas em ciclos futuros. Classifica cada compra como realizada ou prevista. Trata os pagamentos de fatura como compromissos anteriores, desconsidera transferências próprias e abate estornos conforme as regras do indicador. Seu detalhamento mostra a composição e a evolução diária, com a origem dos valores e a identificação de estimativas.
 
 ### Detalhamento dos indicadores
 
-Indicadores não vazios de essencialidade, categoria superior, natureza e gastos controláveis abrem um modal consultivo. O detalhamento reutiliza contribuições e filtros do dashboard, consolida rateios e estornos, exibe total e quantidade, preserva observações com quebras de linha e oferece ligação para a listagem completa de lançamentos. Não há ação de edição ou exclusão no modal.
+Os indicadores com detalhamento abrem um modal consultivo. Entre eles estão essencialidade, categoria superior, subcategoria, natureza, gastos controláveis, cobertura dos gastos e categorias do orçamento. Conforme o indicador, o modal preserva a base da análise e a opção de previsões, consolida rateios e estornos, mostra as observações e oferece ligação para a listagem de lançamentos. A edição e a exclusão ficam na listagem.
 
 O endpoint exige autenticação e isolamento por usuário. Indicador inválido ou categoria pertencente a outro usuário é rejeitado.
 
@@ -355,7 +394,7 @@ O mascaramento é reaplicado ao modal carregado dinamicamente e aos cálculos do
 
 ## 14. Previsões, realizados e recorrência manual
 
-Conta prevista: `criar_lancamento` cria evento `PREVISTO` e `Titulo`, sem `MovimentoConta`. O dashboard usa o título em projeções; não entra em receita/despesa realizados nem no saldo atual.
+Ao criar um lançamento de conta previsto, `criar_lancamento` registra um evento `PREVISTO` e um `Titulo`, sem movimento de conta. O título pode entrar na projeção de caixa e, quando o usuário ativa **Previsões de conta**, na análise da Visão Geral. O saldo atual usa os movimentos realizados.
 
 Quando um OFX é vinculado ao título, `_confirmar_vinculo_titulo` cria o evento realizado/movimento e chama `liquidar_titulo`; pode copiar rateios proporcionalmente. O título mantém saldo aberto em baixa parcial.
 
@@ -378,7 +417,7 @@ Ao editar uma ocorrência, o usuário pode alterar somente ela ou replicar os ca
 
 A exclusão opcional de futuros atinge somente ocorrências posteriores `PREVISTO` e editáveis. São preservados lançamentos realizados, importados, títulos liquidados/programados e compras em faturas bloqueadas. OFX e planilha permanecem fora da recorrência.
 
-**NÃO IDENTIFICADO:** scheduler, Celery, cron ou outro processamento que gere novas ocorrências no futuro; todas são materializadas na criação manual.
+As ocorrências são materializadas na criação manual. O agendador da Central de notificações, descrito na seção 33, consulta previsões já existentes.
 
 ### Observações de lançamentos e importações
 
@@ -410,7 +449,7 @@ No cartão, estorno é natureza `ESTORNO` e reduz a fatura por `total_creditos`;
 - `Fatura.ciclo`: chave do ciclo e filtro de fatura/dashboard de cartão.
 - `Importacao.data_*`: metadados do arquivo.
 
-No dashboard, a análise de conta usa `EventoFinanceiro.data` como competência, enquanto saldo e caixa usam `MovimentoConta.data_efetiva`, inclusive quando a data final está no meio do mês. A interface atual expõe intervalo, conta e cartão. O backend também aceita origem e natureza, mas os controles correspondentes estão comentados no template e não devem ser descritos como filtros visíveis.
+Na Visão Geral, a análise de conta usa `EventoFinanceiro.data` e saldo e caixa usam `MovimentoConta.data_efetiva`. No cartão, a base analítica determina o uso do vencimento da parcela ou da data original da compra. A interface exibe intervalo, conta, cartão, Base da análise e Previsões de conta. Origem e natureza são parâmetros aceitos no backend, inclusive em links de detalhamento.
 
 ### Filtros da página de lançamentos
 
@@ -457,6 +496,9 @@ As regras principais estão em:
 - `financeiro/services/cartoes_faturas.py`: compra parcelada, distribuição de centavos, ciclo informado e edição de parcela.
 - `financeiro/services/dashboard.py`: resultado líquido, caixa, projeções, categorias, essenciais, economia, alertas, limites e leitura do total projetado compartilhado.
 - `financeiro/services/detalhamento_dashboard.py`: composição consultiva dos indicadores e ligação com lançamentos filtrados.
+- `financeiro/services/orcamentos.py` e `financeiro/services/cobertura_credito.py`: realizado e alertas de orçamento, cobertura pela renda e pelo saldo inicial.
+- `financeiro/services/regras_categoria.py`: condições, prioridade, aplicação das regras de categorização e sugestões manuais.
+- `financeiro/api_views.py`, `financeiro/services/previsoes.py`, `financeiro/services/tokens_api.py` e `financeiro/services/notificacoes.py`: consulta autenticada e processamento das previsões diárias.
 - `financeiro/services/cartoes_faturas.py::calcular_totais_parcelas`: composição confirmada/projetada de fatura.
 - `financeiro/services/cartoes_faturas.py::aviso_ciclo_cartao`: validação informativa da data contra o fechamento.
 - `financeiro/services/saldo_contas.py`: reprocessamento mensal e saldo por data.
@@ -468,7 +510,20 @@ As regras principais estão em:
 
 Há foreign keys com `PROTECT`, `CASCADE` ou `SET` conforme entidade; constraints únicas para fatura/ciclo, parcela, rateio, título por fatura, série/número recorrente, idempotência e evidência. Não foram identificados triggers ou procedures de banco. A maior parte da regra de negócio está no Python.
 
-As migrations `0001` a `0015` aparecem aplicadas no ambiente consultado. `0014` corrige observações históricas e `0015` cria a estrutura da recorrência. Em 16/10/2026, `makemigrations --check --dry-run` propunha a próxima migration para renomear o índice de `SaldoContaPeriodo`; essa renomeação não foi criada durante a revisão documental. A evolução de 19/10 ocupou a numeração `0016` com `vinculo_titulo_importacao`; por isso, a renomeação permanece como possível `0017` independente.
+O app `financeiro` tem migrações versionadas de `0001` a `0022`.
+
+| Migração | Mudança registrada |
+|---|---|
+| `0014` | Limpeza de observações automáticas antigas da importação. |
+| `0015` | Persistência das séries de recorrência manual. |
+| `0016` | Vínculo persistido de vários títulos a um item de importação. |
+| `0017` e `0018` | Cadastro de regras com condições, migração das regras legadas e atualização dos rótulos do motor. |
+| `0019` | Renomeação do índice de `SaldoContaPeriodo`. |
+| `0020` | Opção de retirar uma conta da composição da Visão Geral. |
+| `0021` | Tokens de acesso à API. |
+| `0022` | Notificações e controle de execução da Central. |
+
+Para verificar quais migrações foram aplicadas, consulte `showmigrations financeiro` no ambiente correspondente. A lista acima descreve os arquivos versionados.
 
 ## 20. Matriz de impacto atual
 
@@ -476,13 +531,13 @@ As migrations `0001` a `0015` aparecem aplicadas no ambiente consultado. `0014` 
 |---|---:|---:|---:|---:|---:|---:|
 | Receita recebida | Sim | Sim | Não | Não | Entrada | Sim |
 | Despesa em conta | Sim | Não | Sim | Não | Saída | Sim se categoria computável |
-| Compra cartão | Não | Não | Sim no intervalo de vencimento | Sim | Não imediato | Sim no intervalo se parcela realizada e categoria computável |
-| Parcela prevista | Não | Não | Não realizado | Somente na projeção | Não | Não |
+| Compra cartão | Não | Conforme a natureza | Conforme a base da análise | Sim | Não imediato | Pela parcela por competência ou pelo valor integral na data da compra, conforme a elegibilidade da categoria |
+| Parcela prevista | Não | Conforme a natureza e a base | Pode entrar por competência | Somente na projeção | Não | Pode entrar na análise de cartão conforme a base |
 | Pagamento de fatura | Sim | Não | Não no dashboard | Reduz título | Saída | Não |
 | Transferência própria | Depende do movimento | Não | Não no dashboard | Não | Sim | Não no dashboard |
 | Saque | Sim | Não | Depende da categoria/natureza | Não | Saída | Depende; não há rotina patrimonial específica identificada |
 | Estorno cartão | Não | Não | Reduz a despesa líquida quando elegível | Reduz por crédito | Não imediato | Melhora o resultado quando ligado a categoria de despesa computável |
-| Lançamento previsto | Não | Não realizado | Não realizado | Se título de fatura, depende | Não | Não |
+| Lançamento previsto de conta | Não | Pode entrar na análise opcional | Pode entrar na análise opcional | Conforme vínculo com fatura | Apenas projetado | Pode entrar com **Previsões de conta** e título elegível |
 | Empréstimo | Depende do evento lançado | Depende | Depende | Não identificada | Depende | Depende da natureza/categoria |
 | Tarifa bancária | Sim se movimento | Não | Sim se classificada | Não | Saída | Sim se `computa_resultado=True` |
 
@@ -492,7 +547,7 @@ As migrations `0001` a `0015` aparecem aplicadas no ambiente consultado. `0014` 
 |---|---|---:|---:|---:|
 | Receita normal | RECEITA | Sim | Sim quando realizada | Sim |
 | Despesa normal | DESPESA | Sim | Sim em conta / não no momento da compra cartão | Sim |
-| Compra cartão | DESPESA | Sim | Não imediato | Sim quando parcela realizada e categoria computável |
+| Compra cartão | DESPESA | Sim | Não imediato | Conforme a base da análise e a categoria computável |
 | Pagamento fatura | PAGAMENTO_FATURA | Não | Sim | Não |
 | Transferência própria | TRANSFERENCIA | Não | Sim nos lados | Não |
 | Saque | DESPESA/TRANSFERENCIA conforme cadastro | Não | Sim | Depende da implementação/categoria |
@@ -504,11 +559,11 @@ As colunas “Recomendado” são orientação de domínio, não afirmação de 
 
 ## 22. Testes e cobertura atual
 
-Foram localizados testes em `financeiro/tests/` para OFX/parser, importação, reimportação, conciliação, cartão/fatura, fechamento/pagamentos, parcelas futuras, dashboard, categorias, lançamentos, pessoas, menu e formatação.
+As suítes de `financeiro/tests/` incluem parser de OFX, importação e reimportação, conciliação, cartão e fatura, fechamento e pagamentos, parcelas futuras, lançamentos, categorias, pessoas, menu e formatação.
 
-Há cenários explícitos para reimportação sem duplicidade, histórico de classificação, pré-vínculo estrito, busca ampla, proteção de revisados, parcelas previstas, pagamento de fatura, baixa parcial, recorrência, agrupamento, privacidade do dashboard, PWA e segurança por usuário.
+Há testes para parcelamento unitário de planilha, categoria revisada em vínculo, natureza do OFX pelo sinal, regras de categorização, base da análise, previsões de conta, cobertura dos gastos, realizado de orçamento, composição da Visão Geral e indicadores dos cadastros. As suítes também cobrem API de previsões, Central de notificações, PWA, migração de observações e isolamento por usuário.
 
-### Verificação executada em 19/10/2026
+### Registro de verificação de 19/10/2026
 
 - `manage.py check`: aprovado, sem problemas.
 - `manage.py test financeiro.tests --keepdb`: 258 testes aprovados.
@@ -516,9 +571,7 @@ Há cenários explícitos para reimportação sem duplicidade, histórico de cla
 - `showmigrations financeiro`: migrations `0001` a `0015` aplicadas.
 - `git diff --check`: sem erro de whitespace nos arquivos rastreados; apenas avisos LF/CRLF.
 
-Na atualização de 19/10, foi criada a migration `0016_vinculo_titulo_importacao` para a conciliação múltipla de títulos por OFX de conta. `makemigrations --check --dry-run` ainda propõe somente a renomeação preexistente do índice de `SaldoContaPeriodo`, agora como possível `0017`; ela não foi incluída nesta evolução.
-
-Essas execuções não constituem validação de instalação PWA, service worker real, `localStorage`, interação do modal/simulador, navegador móvel, Docker, proxy HTTPS, PostgreSQL de produção ou ambiente publicado.
+Os resultados acima pertencem à execução registrada em outubro. A seção 19 descreve a cadeia atual de migrações versionadas e a seção 28 indica o alcance da revisão de dezembro.
 
 ## 23. Inconsistências e riscos identificados
 
@@ -528,7 +581,7 @@ O dashboard e a tela de faturas agora usam `calcular_totais_parcelas`. O usuári
 
 ### ALTO — Dias de fechamento/vencimento não participavam do ciclo — TRATADO SEM REALOCAÇÃO
 
-`Fatura.ciclo` representa o mês esperado de vencimento/pagamento. Vencimento explícito define o ciclo esperado. Sem ele, compra até o fechamento, inclusive, sugere pagamento no mês seguinte; compra posterior sugere dois meses à frente. Em `N/M`, a estimativa derivada da compra avança `N - 1` meses. O aviso não altera o ciclo informado nem move compras.
+`Fatura.ciclo` representa o mês esperado de vencimento ou pagamento. A seção 9 descreve a regra atual, com vencimento explícito como primeira referência e cálculo pelos dias de fechamento e vencimento quando necessário. O aviso preserva o ciclo escolhido.
 
 ### RESOLVIDO — Reimportação do mesmo arquivo
 
@@ -546,21 +599,12 @@ Há enums/categorias, mas não foi encontrada rotina que crie automaticamente do
 
 Parser genérico e fallback suportam estruturas OFX, mas não há regra específica por banco. Impacto: variações de descrição, parcelamento ou sinais podem exigir revisão manual.
 
-### MÉDIO — Estado de migrations não está limpo
-
-O banco consultado possuía `0001` a `0015` aplicadas na verificação de 16/10. A migration `0016_vinculo_titulo_importacao` deve ser aplicada antes de usar a conciliação múltipla; separadamente, `makemigrations --check --dry-run` ainda propõe renomear o índice de `SaldoContaPeriodo` como possível `0017`.
-
-### BAIXO — Teste textual de lançamentos desatualizado — CORRIGIDO
-
-A expectativa foi atualizada para a orientação atual do formulário sobre lançamento único, compra parcelada e recorrência. O teste focado e a suíte completa com 258 casos foram aprovados em 19/10/2026.
-
 ## 24. Funcionalidades ainda não identificadas ou fora do escopo
 
 - Ajuste automático de vencimento para fins de semana/feriados.
 - Agendador que crie novas ocorrências recorrentes em segundo plano; a recorrência manual materializada já está implementada.
 - Rotina automática de transferência patrimonial entre contas.
 - Associação conclusiva de estorno à compra original.
-- Indicador de orçamento usando `Orcamento`.
 - Conciliação automática de um destino novo sem revisão humana.
 
 Recorrência manual, pagamento parcial, transporte de saldo, fechamento versionado, baixa parcial e importação de compras futuras estão implementados e não devem continuar descritos como evoluções futuras.
@@ -568,15 +612,12 @@ Recorrência manual, pagamento parcial, transporte de saldo, fechamento versiona
 ## 25. Dívida técnica relacionada às regras financeiras
 
 - A composição de apresentação da fatura foi centralizada, mas o cálculo operacional persistido/fechamento continua em `fechamento_faturas.py` e `recalcular_fatura`; são conceitos distintos e devem permanecer documentados.
-- O ciclo continua sendo calculado por soma de meses; o dia de fechamento gera aviso, não realocação.
+- Os ciclos seguintes são calculados por soma de meses. Para o aviso de ciclo, a estimativa usa o vencimento explícito ou os dias cadastrados de fechamento e vencimento, preservando o ciclo escolhido.
 - Resultado é centralizado no dashboard, mas outras telas possuem somas próprias.
 - A camada de persistência está espalhada em services/views, sem repository explícito.
 - `SaldoContaPeriodo` é cache materializado que exige reprocessamento após alteração/exclusão de movimentos.
 - O comportamento de mesmo arquivo OFX depende de hash para rastreabilidade, chave por item e vínculos de evidência; o hash não é mais uma restrição única.
-- O nome do índice de `SaldoContaPeriodo` ainda produz uma migration de renomeação pendente.
-- A suíte de lançamentos possui uma expectativa textual desatualizada.
 - A PWA depende de HTTPS/localhost; o Compose não fornece terminação TLS por si só.
-- As suítes foram executadas no `.venv`; ainda não houve validação em produção, PostgreSQL real, Docker publicado ou navegador visual.
 
 ## 26. Rastreabilidade resumida
 
@@ -598,7 +639,7 @@ Recorrência manual, pagamento parcial, transporte de saldo, fechamento versiona
 | Transporte | `criar_transporte`, `_confirmar_item_cartao` |
 | Totais confirmado/projetado | `financeiro/services/cartoes_faturas.py::calcular_totais_parcelas`, consumido por `consultar_cartoes_faturas` e `financeiro/services/dashboard.py` |
 | Aviso de ciclo | `financeiro/services/cartoes_faturas.py::aviso_ciclo_cartao`, `LancamentoForm`, `CompraCartaoForm` e `financeiro/views.py::importacao_revisao` |
-| Resultado | `financeiro/services/dashboard.py::_adicionar_linha_analitica` |
+| Resultado e base da análise | `financeiro/services/dashboard.py::gerar_contribuicoes_analiticas`, `carregar_contribuicoes_dashboard` |
 | Despesas líquidas | `financeiro/services/dashboard.py::_despesas_liquidas` |
 | Intervalo inclusivo | `financeiro/services/dashboard.py::_intervalo_dashboard` |
 | Detalhamento consultivo | `financeiro/services/detalhamento_dashboard.py::consultar_detalhamento_dashboard` |
@@ -606,6 +647,13 @@ Recorrência manual, pagamento parcial, transporte de saldo, fechamento versiona
 | Privacidade visual | `templates/financeiro/dashboard.html::applyValuesVisibility` |
 | Saldo | `financeiro/services/saldo_contas.py::reprocessar_saldo_conta`, `financeiro/services/dashboard.py::_saldo_contas` |
 | Gastos controláveis | `dashboard::consultar_dashboard`, `_pontos_atencao` |
+| Previsões de conta na análise | `financeiro/services/dashboard.py::_titulos_previstos_conta`, parâmetro `include_account_forecasts` |
+| Cobertura dos gastos | `financeiro/services/cobertura_credito.py::consultar_cobertura_credito` |
+| Orçamento da Visão Geral | `financeiro/services/orcamentos.py::resumir_orcamento_dashboard`, `alertas_orcamento_dashboard` |
+| Contas que compõem a Visão Geral | `financeiro/services/filtros_financeiros.py::resolver_filtros_financeiros`, `Conta.nao_compoe_dashboard` |
+| Motor de regras | `financeiro/services/regras_categoria.py::avaliar_e_aplicar_regra`, `RegraCategoriaCondicao` |
+| Categoria revisada do vínculo | `financeiro/services/importacao_ofx.py::_substituir_categoria_evento_revisado`, `_substituir_categoria_parcela_revisada` |
+| API e notificações de previsões | `financeiro/api_views.py::consultar_previsoes_view`, `financeiro/services/previsoes.py::consultar_previsoes`, `financeiro/services/notificacoes.py::executar_ciclo_notificacoes` |
 | Recorrência manual | `financeiro/services/lancamentos.py::criar_lancamentos_recorrentes`, `replicar_edicao_recorrencia` |
 | Agrupamento por fatura | `financeiro/services/lancamentos.py::_agrupar_linhas_cartao_por_fatura` |
 | Clonagem de lançamento | `financeiro/views.py::dados_clonagem_lancamento`, `lancamento_clonar` |
@@ -632,19 +680,9 @@ Recorrência manual, pagamento parcial, transporte de saldo, fechamento versiona
 
 ## 28. Limitações e estado da entrega
 
-Houve alterações de schema e dados durante a evolução registrada neste documento. Em especial, `0014_remover_observacoes_automaticas_importacao` corrige dados históricos, `0015_lancamentos_recorrentes` adiciona a série recorrente e `0016_vinculo_titulo_importacao` cria a persistência da conciliação múltipla de títulos. As migrations até `0015` apareciam aplicadas no ambiente consultado em 16/10; a `0016` deve ser aplicada nos ambientes que receberem esta evolução. A renomeação preexistente de índice permanece uma decisão separada para possível `0017`.
+A revisão de 13/12/2026 foi estática. Ela registra o comportamento encontrado no código, as migrações versionadas e os cenários dos testes existentes.
 
-Os testes foram executados no ambiente virtual local com banco de testes preservado; os resultados estão na seção 22. Não foram executados nesta revisão:
-
-- build/deploy e smoke test do Docker publicado;
-- validação contra o PostgreSQL de produção;
-- interação visual completa em navegador desktop, celular ou tablet;
-- instalação e atualização real da PWA;
-- queda de conexão e fallback do service worker;
-- persistência de `localStorage`, modal e simulador em navegador real;
-- proxy HTTPS e acesso externo publicado.
-
-Testes Django, análise estática e `manage.py check` não substituem essas verificações. O ciclo informado continua sendo a decisão operacional; o dia de fechamento produz orientação, não realocação automática.
+O estado das migrações aplicadas, a execução das suítes, o acesso à API em ambiente publicado, a execução efetiva do agendador, o Docker, o PostgreSQL, o proxy HTTPS e os fluxos em navegador e PWA ficaram fora desta verificação. A seção 22 preserva o resultado da execução histórica.
 
 ## 29. Registro da implementação de fatura e ciclo — 08/10/2026
 
@@ -655,7 +693,7 @@ Testes Django, análise estática e `manage.py check` não substituem essas veri
 3. `Saldo transportado` permanece separado da projeção e participa apenas do `Saldo exigível` operacional.
 4. `faturaAtual` permanece disponível por compatibilidade e agora significa `total_projetado`.
 5. O dia de fechamento é validado de forma informativa; não altera o ciclo escolhido, o status da importação ou a confirmação.
-6. Sem vencimento explícito, compra realizada até o fechamento, inclusive, sugere o ciclo de pagamento do mês seguinte; compra posterior ao fechamento sugere o ciclo de dois meses à frente. Em `N/M`, a estimativa avança ainda `N - 1` meses.
+6. O aviso estima o ciclo de vencimento sem realocar a compra. O cálculo atual considera os dias cadastrados de fechamento e vencimento, conforme a seção 9.
 7. Não são aplicados ajustes de fim de semana, feriado ou calendário bancário.
 
 ### Interfaces atualizadas
@@ -692,10 +730,10 @@ A matriz registrada em 08/10 foi reconciliada abaixo com a aplicação atual de 
 - Transferências e saques serão tratados por categoria, sem rotina específica nesta etapa.
 - Não será implementada associação automática de estorno à compra original.
 - O ajuste de 08/10 não alterou a reimportação OFX; o comportamento atual, incluindo novo lote de auditoria sem duplicidade financeira, está consolidado na seção 6.
-- A recorrência foi adiada naquele momento, mas depois foi implementada para lançamentos manuais pela migration `0015_lancamentos_recorrentes`. O indicador de orçamento no dashboard continua fora do escopo identificado.
+- A recorrência, adiada no ajuste de 08/10, foi implementada para lançamentos manuais pela migração `0015_lancamentos_recorrentes`. O quadro de orçamento foi acrescentado posteriormente à Visão Geral e está descrito na seção 13.
 - A ausência de alteração de modelo, migration, schema ou endpoint referia-se somente à matriz formal de 08/10; não descreve as evoluções posteriores.
 
-## 31. Importação de compras futuras e conciliação posterior via OFX — implementação inicial de 08/10 e estado atual em 16/10/2026
+## 31. Importação por planilha de cartão e conciliação posterior via OFX
 
 ### Finalidade
 
@@ -716,26 +754,28 @@ Compras realizadas durante o ciclo do cartão podem ser registradas antes do fec
 |---|---:|---|
 | `descricao` | Sim | Descrição ou estabelecimento, limitada ao tamanho do lançamento |
 | `data_compra` | Sim | `DD/MM/AAAA`, `AAAA-MM-DD` ou data nativa XLSX |
-| `valor_total` | Sim | Valor positivo, aceitando formato brasileiro |
-| `quantidade_parcelas` | Sim | Quantidade positiva de parcelas |
+| `valor_total` | Sim | Valor unitário de cada parcela, aceitando formato brasileiro. Deve ser diferente de zero. |
+| `quantidade_parcelas` | Sim | Quantidade inteira positiva de parcelas. |
 | `categoria` | Não | Categoria ativa existente do usuário |
 | `pessoa` | Não | Pessoa ativa existente do usuário |
 | `ambito` | Não | Âmbito existente; vazio usa `NAO_DEFINIDO` |
 | `observacao` | Não | Texto complementar |
 
-Cartão e ciclo não são repetidos por linha. A primeira versão é exclusiva para compras/despesas e não aceita pagamento de fatura, transferência ou estorno como operação da planilha.
+Cartão e ciclo inicial são informados no lote. Uma linha com valor positivo é classificada inicialmente como despesa. Uma linha negativa é classificada inicialmente como estorno. A descrição reconhecida como `PAGAMENTO DEBITO EM CONTA` segue o fluxo de pagamento de fatura, sem criar parcela. O modelo da planilha não tem uma coluna para indicar transferência.
 
 ### Criação das previsões
 
-Após a confirmação do lote:
+Quando uma compra ou estorno novo da planilha é criado na confirmação do lote, o serviço executa estes passos.
 
-1. É criado um evento de despesa `PREVISTO`.
+1. É criado um evento `PREVISTO` com a natureza revisada.
 2. É criada uma `CompraCartao` com o valor total e a chave determinística.
 3. Todas as `ParcelaCartao` são criadas como `PREVISTO`, inclusive a primeira.
 4. O primeiro ciclo é o informado no lote; os seguintes usam `proximo_ciclo`.
-5. O valor é distribuído em centavos usando a mesma regra da compra manual.
+5. Cada parcela recebe o valor unitário informado. O total da compra é o valor unitário multiplicado pela quantidade e recebe a indicação de estimativa quando há mais de uma parcela.
 
-Duplicidades por cartão, descrição normalizada, data, valor total e quantidade de parcelas ficam pendentes para decisão explícita. Não são criadas silenciosamente.
+Por exemplo, `valor_total=429,00` e `quantidade_parcelas=3` geram três parcelas de R$ 429,00 e uma compra de R$ 1.287,00. O lançamento manual continua dividindo o total informado, incluindo a distribuição dos centavos quando necessário.
+
+Duplicidades por cartão, descrição normalizada, data, valor unitário informado e quantidade de parcelas recebem a ação inicial **Ignorar** na revisão. O usuário pode escolher criar explicitamente.
 
 ### Pré-vínculo e conciliação OFX atuais
 
@@ -751,7 +791,9 @@ Mesmo com um único candidato, a correspondência não é confirmada automaticam
 
 A busca manual é deliberadamente mais ampla. Para cartão, o escopo `Sugestões` exige a mesma data e tolera diferença de até um centavo no valor antes de ordenar por pontuação; `Buscar em todos` remove esse corte e recupera as parcelas estruturalmente elegíveis do ciclo para permitir escolha humana. Pontuação, descrição, categoria, pessoa e `N/M` ajudam a ordenar e explicar a lista, mas não substituem a regra estrita do pré-vínculo automático.
 
-Antes da confirmação, a parcela planejada continua `PREVISTO`. Depois da confirmação do vínculo, passa a `REALIZADO`, recebe o valor efetivo, a fatura é recalculada e a evidência da liquidação é registrada. A disponibilidade do destino é revalidada no backend para impedir vínculo duplicado ou concorrente.
+Antes da confirmação do OFX, a parcela planejada continua `PREVISTO`. Depois da confirmação do vínculo OFX, passa a `REALIZADO`, recebe o valor efetivo e tem a fatura recalculada. O item do lote mantém os vínculos com o evento e a parcela para rastreabilidade. A disponibilidade do destino é revalidada no backend.
+
+Ao vincular uma linha de planilha diretamente a uma parcela prevista já existente, a confirmação pode aplicar a categoria revisada e mantém a parcela prevista. A realização da parcela no fluxo de conciliação ocorre no OFX de cartão.
 
 Reimportações de evidências já confirmadas reutilizam os vínculos pela chave de conciliação e não criam novos efeitos financeiros. O ciclo informado pelo usuário não é alterado automaticamente: aviso de fechamento não desloca compras históricas ou planejadas.
 
@@ -760,13 +802,12 @@ Reimportações de evidências já confirmadas reutilizam os vínculos pela chav
 - A tela de importação possui fluxo separado para OFX e planilha de compras futuras.
 - Há modelo CSV para download; XLSX e CSV são aceitos no upload.
 - A revisão de importação permanece compartilhada entre as duas origens.
-- Não há endpoint público novo.
-- Não há nova tabela, campo de banco ou migration estrutural; `adaptador`, `registro_original` e o status textual existentes são reutilizados.
+- A importação por planilha reutiliza `Importacao`, `ItemImportacao`, `adaptador`, `registro_original` e o status textual `PLANEJADO`. A API de previsões é uma integração distinta, descrita na seção 33.
 - `Fatura`, `CompraCartao`, `ParcelaCartao`, fechamento e limite de cartão preservam suas regras atuais.
 
 ### Testes registrados
 
-Os testes atuais cobrem leitura XLSX/CSV, valores brasileiros, validação de categoria, parcelamento entre anos, duplicidade, pré-vínculo estrito, ambiguidade, busca ampla, troca manual do destino, revalidação na confirmação e reimportação sem novo efeito financeiro. Na verificação de 16/10/2026, as suítes de serviço de importação e planilha somaram 71 testes aprovados.
+Os testes existentes cobrem leitura XLSX/CSV, multiplicação do valor unitário, valores negativos, pagamento identificado pela descrição, validação de categoria, parcelamento entre anos, duplicidade, pré-vínculo estrito, ambiguidade, busca ampla, troca manual do destino e aplicação da categoria na confirmação. Em 16/10/2026, as suítes de serviço de importação e planilha somaram 71 testes aprovados naquela execução.
 
 ## 32. PWA e contingência offline — 14/10/2026
 
@@ -791,3 +832,28 @@ Navegações usam estratégia de rede com fallback para a página offline. Telas
 Ao ativar uma nova versão, o service worker remove caches antigos com o prefixo da aplicação e assume os clientes abertos. Os seis testes automatizados da PWA validam rotas, manifesto, ícones, registro básico e a presença da lógica de fallback no JavaScript servido, mas não simulam uma queda real de conexão nem comprovam instalação, atualização do service worker ou compatibilidade específica de navegador/dispositivo.
 
 Essa implementação não altera modelos financeiros, banco de dados ou regras de cálculo.
+
+## 33. API de previsões e Central de notificações
+
+### Consulta de previsões
+
+A aplicação expõe `POST /api/v1/previsoes/consulta/`. Envie `Content-Type: application/json` e `Authorization: Bearer <token>`. A área **Integrações** exibe o segredo na criação e permite revogar os tokens do usuário. A API consulta as previsões do proprietário do token.
+
+```json
+{
+  "dataConsulta": "2026-12-13",
+  "diasConsulta": 7
+}
+```
+
+`dataConsulta` usa o formato `AAAA-MM-DD`. `diasConsulta` é um inteiro de 0 a 365. A data final é a data inicial somada à quantidade de dias. Os dois limites são inclusivos, portanto `0` consulta somente o dia informado.
+
+A consulta inclui títulos ativos, abertos e com saldo positivo. Para previsões de conta, inclui eventos previstos de despesa, receita ou estorno. Para cartão, inclui títulos de faturas fechadas ou parciais. O saldo ainda programado usa a conta e a data programadas, limitado pelo saldo aberto do título. O saldo residual usa a conta do título e seu vencimento.
+
+A resposta tem `ok`, `periodo`, `totais` e `contas`. Cada grupo contém os itens e seus totais de receitas, despesas e saldo previsto. Itens sem conta entram no grupo **Sem conta definida**. Os valores monetários são strings decimais com duas casas. A API retorna `400` para conteúdo ou parâmetros inválidos, `401` para token ausente, inválido ou revogado e `405` para método diferente de POST. Os erros contêm `ok: false` e um objeto `erro` com `codigo` e `mensagem`.
+
+### Central de notificações
+
+O agendador consulta as previsões do dia para cada usuário ativo e registra uma notificação por usuário, tipo e data de referência quando há conteúdo. Uma reexecução com o mesmo conteúdo preserva a notificação. Conteúdo alterado atualiza o aviso e o marca como não lido. Se as previsões desaparecerem, o aviso existente pode ser arquivado automaticamente. A Central oferece leitura, marcação de todos como lidos, arquivamento e restauração.
+
+O serviço `notificacoes` do Compose executa o comando `executar_central_notificacoes`. A configuração versionada verifica a cada 60 segundos a partir do horário de referência de 06:00 no fuso do Django, com até três tentativas automáticas e intervalo de 15 minutos entre tentativas em caso de erro. A verificação antes do horário aguarda a janela do dia. O controle por tipo e data evita duplicar uma execução concluída, e o bloqueio temporário protege contra execuções simultâneas. O parâmetro `--once` verifica o agendamento uma vez. `--once --forcar` permite reprocessar a data corrente, sujeito ao bloqueio de uma execução em andamento.
