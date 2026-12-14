@@ -237,6 +237,21 @@ class Fatura(TimestampedModel):
         return f"{self.cartao} {self.ciclo}"
 
 
+class FiltroLancamentos(TimestampedModel):
+    usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    nome = models.CharField(max_length=120)
+    criterios = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["nome", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["usuario", "nome"], name="uniq_filtro_lancamentos_usuario_nome"),
+        ]
+
+    def __str__(self) -> str:
+        return self.nome
+
+
 class SerieLancamentoRecorrente(TimestampedModel):
     usuario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     quantidade_ocorrencias = models.PositiveSmallIntegerField()

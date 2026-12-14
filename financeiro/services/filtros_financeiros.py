@@ -85,6 +85,7 @@ def resolver_filtros_financeiros(
     return {
         "contas": contas,
         "conta_selecionada": conta_selecionada,
+        "todos_cartoes": cartoes,
         "cartoes_compativeis": cartoes_compativeis,
         "cartao_selecionado": cartao_selecionado,
         "cartoes_filtrados": [cartao_selecionado] if cartao_selecionado else cartoes_compativeis,

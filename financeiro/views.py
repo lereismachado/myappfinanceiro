@@ -21,12 +21,14 @@ from .forms import (
     CategoriaForm,
     CompraCartaoForm,
     ContaForm,
+    CriteriosFiltroLancamentosForm,
     ClonagemPeriodoOrcamentoForm,
     ImportacaoDespesasOrcamentoForm,
     ImportacaoOFXForm,
     ImportacaoPlanilhaForm,
     ItemImportacaoForm,
     LancamentoForm,
+    NomeFiltroLancamentosForm,
     OrcamentoForm,
     FechamentoFaturaForm,
     ProgramacaoPagamentoForm,
@@ -40,7 +42,7 @@ from .forms import (
     SugestaoRegraLancamentoForm,
     TokenAcessoApiForm,
 )
-from .models import Ambito, Cartao, Categoria, Conta, EventoFinanceiro, Fatura, Importacao, ItemImportacao, Liquidacao, NaturezaEvento, NotificacaoCentral, Orcamento, ParcelaCartao, Pessoa, RegraCategoria, RegraCategoriaCondicao, Situacao, Titulo, TokenAcessoApi, VinculoTituloImportacao
+from .models import Ambito, Cartao, Categoria, Conta, EventoFinanceiro, Fatura, FiltroLancamentos, Importacao, ItemImportacao, Liquidacao, NaturezaEvento, NotificacaoCentral, Orcamento, ParcelaCartao, Pessoa, RegraCategoria, RegraCategoriaCondicao, Situacao, Titulo, TokenAcessoApi, VinculoTituloImportacao
 from .ofx import OFXError, OFXParser
 from .services.cartoes_faturas import (
     aviso_ciclo_cartao,
@@ -408,7 +410,85 @@ def lancamentos(request):
         )
     except DetalhamentoDashboardInvalido as exc:
         raise Http404("Detalhamento não encontrado.") from exc
+    contexto["filtros_salvos"] = [
+        _dados_filtro_lancamentos(filtro)
+        for filtro in FiltroLancamentos.objects.filter(usuario=request.user)
+    ]
+    contexto["campos_filtros_salvos"] = list(CriteriosFiltroLancamentosForm.base_fields)
+    contexto["form_nome_filtro"] = NomeFiltroLancamentosForm(auto_id="saved_filter_%s")
+    contexto["cartoes_filtros_salvos"] = [
+        {
+            "id": str(cartao.pk),
+            "conta": str(cartao.conta_pagamento_padrao_id or ""),
+            "nome": cartao.nome if cartao.ativo else f"{cartao.nome} (inativo)",
+        }
+        for cartao in contexto["todos_cartoes"]
+    ]
     return render(request, "financeiro/eventos.html", contexto)
+
+
+def _dados_filtro_lancamentos(filtro):
+    return {
+        "id": str(filtro.pk),
+        "nome": filtro.nome,
+        "criterios": filtro.criterios,
+        "url": reverse("filtro_lancamentos_gerenciar", args=[filtro.pk]),
+    }
+
+
+def _erro_formulario_filtro(formulario):
+    mensagens = [
+        f"{formulario.fields[campo].label}: {' '.join(erros)}"
+        for campo, erros in formulario.errors.items()
+    ]
+    return JsonResponse({"mensagem": " ".join(mensagens)}, status=400)
+
+
+@login_required
+@require_POST
+def gerenciar_filtro_lancamentos(request, pk=None):
+    filtros = FiltroLancamentos.objects.filter(usuario=request.user)
+    acao = request.POST.get("acao")
+    if acao not in ({"criar"} if pk is None else {"renomear", "atualizar", "excluir"}):
+        return JsonResponse({"mensagem": "Ação inválida para o filtro salvo."}, status=400)
+
+    filtro = get_object_or_404(filtros, pk=pk) if pk is not None else None
+    if acao == "excluir":
+        filtro.delete()
+        return JsonResponse({"mensagem": "Filtro excluído."})
+
+    alteracoes = {}
+    if acao in {"criar", "renomear"}:
+        formulario_nome = NomeFiltroLancamentosForm(request.POST)
+        if not formulario_nome.is_valid():
+            return _erro_formulario_filtro(formulario_nome)
+        alteracoes["nome"] = formulario_nome.cleaned_data["nome"]
+    if acao in {"criar", "atualizar"}:
+        formulario_criterios = CriteriosFiltroLancamentosForm(request.POST, usuario=request.user)
+        if not formulario_criterios.is_valid():
+            return _erro_formulario_filtro(formulario_criterios)
+        alteracoes["criterios"] = formulario_criterios.criterios()
+
+    nome_duplicado = {"mensagem": "Você já tem um filtro salvo com esse nome."}
+    if acao == "criar":
+        filtro, criado = filtros.get_or_create(
+            usuario=request.user, nome=alteracoes["nome"], defaults={"criterios": alteracoes["criterios"]},
+        )
+        if not criado:
+            return JsonResponse(nome_duplicado, status=409)
+        return JsonResponse({"filtro": _dados_filtro_lancamentos(filtro), "mensagem": "Filtro salvo."}, status=201)
+
+    try:
+        with transaction.atomic():
+            if not filtros.filter(pk=pk).update(**alteracoes, atualizado_em=timezone.now()):
+                raise Http404("Filtro salvo não encontrado.")
+    except IntegrityError:
+        if acao == "renomear" and filtros.filter(nome=alteracoes["nome"]).exclude(pk=pk).exists():
+            return JsonResponse(nome_duplicado, status=409)
+        raise
+    filtro = get_object_or_404(filtros, pk=pk)
+    mensagem = "Filtro renomeado." if acao == "renomear" else "Filtro atualizado."
+    return JsonResponse({"filtro": _dados_filtro_lancamentos(filtro), "mensagem": mensagem})
 
 
 @login_required

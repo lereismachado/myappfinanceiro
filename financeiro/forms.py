@@ -16,6 +16,7 @@ from .models import (
     Categoria,
     Conta,
     EventoFinanceiro,
+    FiltroLancamentos,
     Importacao,
     ItemImportacao,
     NaturezaEvento,
@@ -605,6 +606,55 @@ class SugestaoRegraLancamentoForm(forms.Form):
             return abs(Decimal(normalizado))
         except (InvalidOperation, TypeError, ValueError):
             return None
+
+
+class NomeFiltroLancamentosForm(forms.Form):
+    nome = forms.CharField(label="Nome do filtro", max_length=FiltroLancamentos._meta.get_field("nome").max_length)
+
+
+class CriteriosFiltroLancamentosForm(forms.Form):
+    account = forms.ModelChoiceField(label="Conta financeira", queryset=Conta.objects.none(), required=False)
+    card = forms.ModelChoiceField(label="Cartão de crédito", queryset=Cartao.objects.none(), required=False)
+    q = forms.CharField(label="Busca", required=False, strip=False)
+    origin = forms.ChoiceField(label="Origem", choices=[("CARTAO", "Cartão"), ("CONTA", "Conta corrente")], required=False)
+    category = forms.ModelChoiceField(label="Categoria", queryset=Categoria.objects.none(), required=False)
+    parent_category = forms.ModelChoiceField(label="Categoria superior", queryset=Categoria.objects.none(), required=False)
+    nature = forms.ChoiceField(label="Natureza do lançamento", choices=NaturezaEvento.choices, required=False)
+    category_nature = forms.ChoiceField(label="Natureza da categoria", choices=Categoria.Natureza.choices, required=False)
+    essentiality = forms.ChoiceField(label="Essencialidade", choices=Categoria.Essencialidade.choices, required=False)
+    computes = forms.ChoiceField(label="Resultado", choices=[("COMPUTA", "Compõe"), ("NAO_COMPUTA", "Não compõe")], required=False)
+    person = forms.ModelChoiceField(label="Pessoa", queryset=Pessoa.objects.none(), required=False)
+    status = forms.ChoiceField(
+        label="Situação",
+        choices=[(Situacao.REALIZADO, "Realizado ou cobrado"), (Situacao.PREVISTO, "Previsto")],
+        required=False,
+    )
+    card_purchase_date = forms.ChoiceField(label="Usar data da compra para cartões", choices=[("1", "Sim")], required=False)
+    group_card_invoices = forms.ChoiceField(label="Agrupar lançamentos de cartão por fatura", choices=[("1", "Sim")], required=False)
+
+    def __init__(self, *args, usuario, **kwargs):
+        super().__init__(*args, **kwargs)
+        categorias = Categoria.objects.filter(usuario=usuario)
+        self.fields["account"].queryset = Conta.objects.filter(usuario=usuario)
+        self.fields["card"].queryset = Cartao.objects.filter(usuario=usuario)
+        self.fields["category"].queryset = categorias.filter(categoria_pai__isnull=False)
+        self.fields["parent_category"].queryset = categorias.filter(categoria_pai__isnull=True)
+        self.fields["person"].queryset = Pessoa.objects.filter(usuario=usuario)
+
+    def clean(self):
+        dados = super().clean()
+        conta = dados.get("account")
+        cartao = dados.get("card")
+        if conta and cartao and cartao.conta_pagamento_padrao_id != conta.pk:
+            self.add_error("card", "Escolha um cartão vinculado à conta selecionada.")
+        return dados
+
+    def criterios(self):
+        return {
+            campo: str(valor.pk) if isinstance(valor, models.Model) else valor
+            for campo, valor in self.cleaned_data.items()
+            if valor not in (None, "")
+        }
 
 
 class LancamentoForm(forms.Form):

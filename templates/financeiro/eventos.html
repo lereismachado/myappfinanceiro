@@ -6,6 +6,7 @@
   .transactions-page{max-width:1600px}.transactions-page .top{margin-bottom:22px}.transactions-header-actions{display:flex;align-items:end;gap:12px}.transactions-period{display:grid;gap:5px;font-size:14px}.transactions-period select{width:auto;min-width:112px}.transactions-header-actions .button{min-height:42px;align-items:center}
   .transactions-filters-panel{margin-bottom:16px}.transactions-filters{margin:0}.transactions-filters-grid{display:grid;grid-template-columns:repeat(4,minmax(170px,1fr));gap:12px;align-items:end}.transactions-filters-grid label{display:grid;gap:5px;font-size:14px}.transactions-date-control{width:100%}.transactions-search{grid-column:span 2}.transactions-filter-note{font-size:14px;color:var(--muted);margin:12px 0 0}.transactions-filter-footer{display:flex;justify-content:flex-end;margin-top:12px}
   .transactions-filters-grid .transactions-checkbox{display:flex;align-items:center;gap:8px;align-self:center}.transactions-checkbox input{width:auto}
+  .saved-transaction-filters{display:flex;flex-wrap:wrap;align-items:end;gap:10px;margin-bottom:16px;padding-bottom:16px;border-bottom:1px solid var(--line)}.saved-transaction-filters label{display:grid;gap:5px;font-size:14px;min-width:min(220px,100%);max-width:100%}.saved-transaction-filters select{min-width:0}.saved-transaction-feedback{flex-basis:100%;margin:0;font-size:14px}.saved-transaction-feedback:empty,.transactions-page button[hidden]{display:none}.transactions-filter-footer{gap:10px;flex-wrap:wrap}.saved-filter-dialog .field{margin:12px 0}.saved-filter-dialog #savedFilterDialogError:empty{display:none}
   .transactions-totals{display:flex;justify-content:flex-end;gap:12px;margin:0 0 16px}.transactions-total-card{min-width:190px;background:white;border:1px solid var(--line);border-radius:10px;padding:12px 16px}.transactions-total-card span{display:block;color:var(--muted);font-size:13px}.transactions-total-card strong{display:block;margin-top:3px;font-size:21px;letter-spacing:-.3px}
   .transactions-list-panel{margin-top:0}.transactions-list-panel .collapsible-summary{padding-bottom:18px}.transactions-list-panel .collapsible-content{padding-top:0}
   .transactions-heading{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:18px}.transactions-heading h2{margin:0}.transactions-count{margin:0 0 8px}.transactions-table-wrap{overflow-x:auto}.transactions-table{min-width:920px}.transactions-table td:first-child,.transactions-table .money{white-space:nowrap}.transactions-table .description{min-width:260px;max-width:460px;overflow-wrap:anywhere}.transactions-table .source-name{min-width:170px}.transactions-table .category-cell{min-width:170px}.transactions-table .pill{display:inline-block;margin-top:5px;background:#edf2fa;color:var(--blue)}.transactions-table .row-actions{gap:12px;min-width:105px}.transactions-table .transaction-main-row.has-observation td{border-bottom:0;padding-bottom:5px}.transactions-table .transaction-observation-row td{padding-top:0}.transactions-table .transaction-observation{color:var(--muted);font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}.transactions-table .transaction-observation strong{color:var(--ink)}.transactions-table .empty{padding:28px;text-align:center;color:var(--muted)}.transactions-footer{font-size:14px;color:var(--muted);margin-top:28px}
@@ -28,6 +29,17 @@
       <span class="collapsible-toggle" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
     </summary>
     <div class="collapsible-content">
+    <div id="savedTransactionFilters" class="saved-transaction-filters" data-create-url="{% url 'filtro_lancamentos_criar' %}">
+      <label for="savedTransactionFilter">Filtros salvos
+        <select id="savedTransactionFilter" aria-describedby="savedFilterReview"></select>
+      </label>
+      <button type="button" class="secondary" data-saved-filter-action="criar">Salvar filtro</button>
+      <button type="button" class="secondary" data-saved-filter-action="renomear" hidden>Renomear</button>
+      <button type="button" class="secondary" data-saved-filter-action="atualizar" hidden>Atualizar com os campos atuais</button>
+      <button type="button" class="secondary" data-saved-filter-action="excluir" hidden>Excluir</button>
+      <p id="savedFilterReview" class="saved-transaction-feedback" role="status"></p>
+      <p id="savedFilterFeedback" class="saved-transaction-feedback" role="status"></p>
+    </div>
     <form id="transactionsFilters" class="transactions-filters" method="get" aria-label="Filtros dos lançamentos">
     {% if dashboard_context %}<input type="hidden" name="dashboard_context" value="1">{% endif %}
     {% if analysis_active %}<input type="hidden" name="analysis_type" value="{{ analysis_type }}"><input type="hidden" name="analysis_value" value="{{ analysis_value }}"><input type="hidden" name="analysis_nature" value="{{ analysis_nature }}">{% if analysis_scope != "all" %}<input type="hidden" name="analysis_scope" value="{{ analysis_scope }}">{% endif %}{% endif %}
@@ -66,10 +78,30 @@
       <label class="transactions-group-card transactions-checkbox" for="groupCardInvoices"><input id="groupCardInvoices" type="checkbox" name="group_card_invoices" value="1"{% if group_card_invoices %} checked{% endif %} data-card-invoice-grouping> Agrupar lançamentos de cartão por fatura</label>
     </div>
     <p class="transactions-filter-note">Conta sem cartão: mostra somente lançamentos diretos da conta. Conta e cartão: mostra os lançamentos e pagamentos vinculados ao cartão. No intervalo, conta usa a data do lançamento e cartão usa {% if card_purchase_date %}a data da compra{% else %}o vencimento da parcela{% endif %}.</p>
-    <div class="transactions-filter-footer"><a class="secondary" href="{% url 'eventos' %}?date_from=&amp;date_to=">Limpar filtros</a></div>
+    <div class="transactions-filter-footer">
+      <a class="secondary" href="{% url 'eventos' %}?date_from=&amp;date_to=">Limpar filtros</a>
+      <button type="submit" id="applySavedTransactionFilters" class="button" hidden>Aplicar filtros</button>
+    </div>
     </form>
     </div>
   </details>
+
+  <dialog id="savedFilterDialog" class="saved-filter-dialog" aria-labelledby="savedFilterDialogTitle">
+    <h2 id="savedFilterDialogTitle"></h2>
+    <form method="post" id="savedFilterForm">
+      {% csrf_token %}
+      <p id="savedFilterConfirmation" hidden></p>
+      <div class="field" id="savedFilterNameField">{{ form_nome_filtro.nome.label_tag }}{{ form_nome_filtro.nome }}</div>
+      <p id="savedFilterDialogError" class="form-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="cancelSavedFilter" class="secondary">Cancelar</button>
+        <button type="submit" id="confirmSavedFilter" class="button">Salvar</button>
+      </div>
+    </form>
+  </dialog>
+  {{ filtros_salvos|json_script:"savedTransactionFiltersData" }}
+  {{ campos_filtros_salvos|json_script:"savedTransactionFieldsData" }}
+  {{ cartoes_filtros_salvos|json_script:"savedTransactionCardsData" }}
 
   <section class="transactions-totals" aria-label="Totais dos lançamentos filtrados">
     <article class="transactions-total-card">
@@ -104,8 +136,168 @@
 <script>
   (() => {
     const filterForm = document.getElementById('transactionsFilters');
-    document.getElementById('periodFilter')?.addEventListener('change', () => filterForm.requestSubmit());
-    filterForm?.querySelectorAll('select:not(#periodFilter), [data-card-invoice-grouping], [data-card-purchase-date]').forEach((field) => field.addEventListener('change', () => filterForm.requestSubmit()));
+    const savedPanel = document.getElementById('savedTransactionFilters');
+    const savedSelect = document.getElementById('savedTransactionFilter');
+    const applyButton = document.getElementById('applySavedTransactionFilters');
+    const reviewNotice = document.getElementById('savedFilterReview');
+    const feedback = document.getElementById('savedFilterFeedback');
+    const dialog = document.getElementById('savedFilterDialog');
+    const dialogTitle = document.getElementById('savedFilterDialogTitle');
+    const dialogForm = document.getElementById('savedFilterForm');
+    const nameInput = dialogForm.elements.namedItem('nome');
+    const nameField = document.getElementById('savedFilterNameField');
+    const confirmation = document.getElementById('savedFilterConfirmation');
+    const dialogError = document.getElementById('savedFilterDialogError');
+    const cancelButton = document.getElementById('cancelSavedFilter');
+    const confirmButton = document.getElementById('confirmSavedFilter');
+    const actionButtons = Array.from(savedPanel.querySelectorAll('[data-saved-filter-action]'));
+    const readData = (id) => JSON.parse(document.getElementById(id).textContent);
+    const savedFilters = new Map(readData('savedTransactionFiltersData').map((filter) => [filter.id, filter]));
+    const savedFields = readData('savedTransactionFieldsData').map((name) => filterForm.elements.namedItem(name)).filter(Boolean);
+    const cards = readData('savedTransactionCardsData');
+    const accountFilter = filterForm.elements.namedItem('account');
+    const cardFilter = filterForm.elements.namedItem('card');
+    let review = false;
+    let saving = false;
+    let dialogAction;
+    let timer;
+
+    const submitAutomatically = () => {
+      if (!review && !dialog.open && !saving) filterForm.requestSubmit();
+    };
+    const syncCardOptions = () => {
+      const account = accountFilter.value;
+      const card = cardFilter.value;
+      const compatible = cards.filter((item) => account === 'all' || item.conta === account);
+      cardFilter.replaceChildren(new Option('Todos os cartões', 'all'), ...compatible.map(({nome, id}) => new Option(nome, id)));
+      cardFilter.value = compatible.some(({id}) => id === card) ? card : 'all';
+    };
+    const syncActions = () => {
+      for (const button of actionButtons) {
+        button.hidden = button.dataset.savedFilterAction !== 'criar' && !savedSelect.value;
+        button.disabled = saving;
+      }
+    };
+    const renderSavedFilters = (current = savedSelect.value) => {
+      const options = Array.from(savedFilters.values()).sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+      savedSelect.replaceChildren(new Option('Selecione um filtro', ''), ...options.map(({nome, id}) => new Option(nome, id)));
+      savedSelect.value = savedFilters.has(current) ? current : '';
+      syncActions();
+    };
+
+    savedSelect.addEventListener('change', () => {
+      syncActions();
+      const selected = savedFilters.get(savedSelect.value);
+      if (!selected) return;
+      window.clearTimeout(timer);
+      review = true;
+      applyButton.hidden = false;
+      feedback.textContent = '';
+      const unavailable = [];
+      for (const field of savedFields) {
+        const value = selected.criterios[field.name];
+        if (field.type === 'checkbox') {
+          field.checked = value === '1';
+        } else if (field instanceof HTMLSelectElement) {
+          field.value = value ?? 'all';
+          if (field.selectedIndex < 0) {
+            unavailable.push(field.labels[0].firstChild.textContent.trim());
+            field.value = 'all';
+          }
+          if (field === accountFilter) syncCardOptions();
+        } else {
+          field.value = value ?? '';
+        }
+      }
+      reviewNotice.textContent = unavailable.length
+        ? `Opções salvas indisponíveis em ${unavailable.join(', ')}. Revise os campos antes de aplicar.`
+        : 'Revise os campos e clique em Aplicar filtros para atualizar os resultados.';
+    });
+
+    const saveFilter = async (action, selected, errorArea) => {
+      if (saving) return;
+      window.clearTimeout(timer);
+      const data = new FormData(dialogForm);
+      data.set('acao', action);
+      if (action === 'criar' || action === 'atualizar') {
+        for (const field of savedFields) {
+          if (field.type === 'checkbox' && !field.checked) continue;
+          if (!field.value || (field instanceof HTMLSelectElement && field.value === 'all')) continue;
+          data.set(field.name, field.value);
+        }
+      }
+      saving = true;
+      syncActions();
+      savedSelect.disabled = cancelButton.disabled = confirmButton.disabled = true;
+      feedback.textContent = '';
+      errorArea.textContent = '';
+      try {
+        const response = await fetch(selected?.url ?? savedPanel.dataset.createUrl, {method: 'POST', body: data});
+        if (!response.headers.get('content-type')?.includes('application/json')) {
+          errorArea.textContent = 'Não foi possível salvar a alteração. Verifique a sessão e tente novamente.';
+          return;
+        }
+        const result = await response.json();
+        if (!response.ok) {
+          errorArea.textContent = result.mensagem;
+          return;
+        }
+        if (action === 'excluir') savedFilters.delete(selected.id);
+        else savedFilters.set(result.filtro.id, result.filtro);
+        renderSavedFilters();
+        dialog.close();
+        feedback.textContent = result.mensagem;
+      } catch {
+        errorArea.textContent = 'Não foi possível salvar a alteração. Verifique sua conexão e tente novamente.';
+      } finally {
+        saving = false;
+        syncActions();
+        savedSelect.disabled = cancelButton.disabled = confirmButton.disabled = false;
+        if (action === 'excluir' && !dialog.open) savedSelect.focus();
+      }
+    };
+
+    const titles = {criar: 'Salvar filtro', renomear: 'Renomear filtro', excluir: 'Excluir filtro'};
+    savedPanel.addEventListener('click', (event) => {
+      const trigger = event.target.closest('[data-saved-filter-action]');
+      if (!trigger) return;
+      const action = trigger.dataset.savedFilterAction;
+      const selected = savedFilters.get(savedSelect.value);
+      if (action === 'atualizar') {
+        saveFilter(action, selected, feedback);
+        return;
+      }
+      window.clearTimeout(timer);
+      dialogAction = action;
+      const deleting = action === 'excluir';
+      dialogTitle.textContent = titles[action];
+      nameField.hidden = nameInput.disabled = deleting;
+      nameInput.value = action === 'renomear' ? selected.nome : '';
+      confirmation.hidden = !deleting;
+      confirmation.textContent = deleting ? `Excluir o filtro “${selected.nome}”?` : '';
+      confirmButton.textContent = deleting ? 'Excluir' : 'Salvar';
+      dialogError.textContent = '';
+      dialog.showModal();
+      if (deleting) cancelButton.focus();
+      else nameInput.focus();
+    });
+    cancelButton.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('cancel', (event) => {
+      if (saving) event.preventDefault();
+    });
+    dialogForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      saveFilter(dialogAction, dialogAction === 'criar' ? null : savedFilters.get(savedSelect.value), dialogError);
+    });
+    renderSavedFilters();
+
+    document.getElementById('periodFilter')?.addEventListener('change', submitAutomatically);
+    filterForm.querySelectorAll('select, [data-card-invoice-grouping], [data-card-purchase-date]').forEach((field) => {
+      field.addEventListener('change', () => {
+        if (review && field === accountFilter) syncCardOptions();
+        submitAutomatically();
+      });
+    });
     const transactionsDateControls = Array.from(filterForm?.querySelectorAll('[data-transactions-date-control]') || []);
     const parseDisplayDate = (value) => {
       const match = value.trim().match(/^(0[1-9]|[12]\d|3[01])\/(0[1-9]|1[0-2])\/(\d{4})$/);
@@ -161,12 +353,14 @@
       field.addEventListener('change', () => {
         if (field.dataset.dateRole === 'from') syncFinalDateFromInitial();
         native.value = toNativeDate(field.value);
-        filterForm.requestSubmit();
+        submitAutomatically();
       });
     });
     const search = document.getElementById('transactionSearch');
-    let timer;
-    search?.addEventListener('input', () => { window.clearTimeout(timer); timer = window.setTimeout(() => filterForm.requestSubmit(), 350); });
+    search?.addEventListener('input', () => {
+      window.clearTimeout(timer);
+      if (!review) timer = window.setTimeout(submitAutomatically, 350);
+    });
   })();
 </script>
 {% endblock %}
