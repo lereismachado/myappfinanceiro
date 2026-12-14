@@ -76,8 +76,10 @@ class FiltrosLancamentosTests(TestCase):
         self.assertEqual(conflito.status_code, 409)
 
         self.client.force_login(self.outro)
-        pagina = self.client.get(reverse("eventos"))
+        pagina = self.client.get(reverse("eventos"), {"filtro_salvo": salvo["id"]})
         self.assertEqual(pagina.context["filtros_salvos"], [])
+        self.assertEqual(pagina.context["filtro_salvo_selecionado"], "")
+        self.assertNotIn("filtro_salvo=", pagina.context["filtros_query"])
         for acao in ("renomear", "atualizar", "excluir"):
             self.assertEqual(self.client.post(salvo["url"], {"acao": acao, "nome": "Alterado"}).status_code, 404)
         self.assertEqual(self.criar().status_code, 201)

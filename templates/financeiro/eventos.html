@@ -41,6 +41,7 @@
       <p id="savedFilterFeedback" class="saved-transaction-feedback" role="status"></p>
     </div>
     <form id="transactionsFilters" class="transactions-filters" method="get" aria-label="Filtros dos lançamentos">
+    <input type="hidden" name="filtro_salvo" value="{{ filtro_salvo_selecionado }}"{% if not filtro_salvo_selecionado %} disabled{% endif %}>
     {% if dashboard_context %}<input type="hidden" name="dashboard_context" value="1">{% endif %}
     {% if analysis_active %}<input type="hidden" name="analysis_type" value="{{ analysis_type }}"><input type="hidden" name="analysis_value" value="{{ analysis_value }}"><input type="hidden" name="analysis_nature" value="{{ analysis_nature }}">{% if analysis_scope != "all" %}<input type="hidden" name="analysis_scope" value="{{ analysis_scope }}">{% endif %}{% endif %}
     <div class="transactions-filters-grid">
@@ -134,10 +135,12 @@
   <footer class="transactions-footer">Conta corrente: movimentos do extrato. Cartão: composição por fatura. Pagamento da fatura aparece no caixa e não é contado novamente como despesa.</footer>
 </div>
 <script>
-  (() => {
+  document.addEventListener('DOMContentLoaded', () => {
     const filterForm = document.getElementById('transactionsFilters');
     const savedPanel = document.getElementById('savedTransactionFilters');
     const savedSelect = document.getElementById('savedTransactionFilter');
+    const filterSelection = filterForm.elements.namedItem('filtro_salvo');
+    const appliedSelection = filterSelection.value;
     const applyButton = document.getElementById('applySavedTransactionFilters');
     const reviewNotice = document.getElementById('savedFilterReview');
     const feedback = document.getElementById('savedFilterFeedback');
@@ -150,6 +153,8 @@
     const dialogError = document.getElementById('savedFilterDialogError');
     const cancelButton = document.getElementById('cancelSavedFilter');
     const confirmButton = document.getElementById('confirmSavedFilter');
+    const deleteForm = document.getElementById('confirmationForm');
+    const deleteDialog = deleteForm.closest('dialog');
     const actionButtons = Array.from(savedPanel.querySelectorAll('[data-saved-filter-action]'));
     const readData = (id) => JSON.parse(document.getElementById(id).textContent);
     const savedFilters = new Map(readData('savedTransactionFiltersData').map((filter) => [filter.id, filter]));
@@ -157,13 +162,21 @@
     const cards = readData('savedTransactionCardsData');
     const accountFilter = filterForm.elements.namedItem('account');
     const cardFilter = filterForm.elements.namedItem('card');
+    const temporalFields = ['period', 'date_from', 'date_to'].map((name) => filterForm.elements.namedItem(name));
+    const visibleFields = [...temporalFields, ...savedFields];
+    const captureFields = () => Object.fromEntries(visibleFields.map((field) => [
+      field.name, field.type === 'checkbox' && !field.checked ? '' : field.value,
+    ]));
+    const appliedFields = captureFields();
+    const deleteDraftKey = 'lancamentos:filtros-apos-exclusao';
     let review = false;
+    let unavailableInReview = [];
     let saving = false;
     let dialogAction;
     let timer;
 
     const submitAutomatically = () => {
-      if (!review && !dialog.open && !saving) filterForm.requestSubmit();
+      if (!review && !dialog.open && !deleteDialog.open && !saving) filterForm.requestSubmit();
     };
     const syncCardOptions = () => {
       const account = accountFilter.value;
@@ -173,6 +186,8 @@
       cardFilter.value = compatible.some(({id}) => id === card) ? card : 'all';
     };
     const syncActions = () => {
+      filterSelection.value = savedSelect.value;
+      filterSelection.disabled = !savedSelect.value;
       for (const button of actionButtons) {
         button.hidden = button.dataset.savedFilterAction !== 'criar' && !savedSelect.value;
         button.disabled = saving;
@@ -185,17 +200,10 @@
       syncActions();
     };
 
-    savedSelect.addEventListener('change', () => {
-      syncActions();
-      const selected = savedFilters.get(savedSelect.value);
-      if (!selected) return;
-      window.clearTimeout(timer);
-      review = true;
-      applyButton.hidden = false;
-      feedback.textContent = '';
+    const fillSavedFields = (criteria) => {
       const unavailable = [];
       for (const field of savedFields) {
-        const value = selected.criterios[field.name];
+        const value = criteria[field.name];
         if (field.type === 'checkbox') {
           field.checked = value === '1';
         } else if (field instanceof HTMLSelectElement) {
@@ -209,9 +217,23 @@
           field.value = value ?? '';
         }
       }
+      return unavailable;
+    };
+    const showReview = (unavailable) => {
+      window.clearTimeout(timer);
+      review = true;
+      unavailableInReview = unavailable;
+      applyButton.hidden = false;
       reviewNotice.textContent = unavailable.length
         ? `Opções salvas indisponíveis em ${unavailable.join(', ')}. Revise os campos antes de aplicar.`
         : 'Revise os campos e clique em Aplicar filtros para atualizar os resultados.';
+    };
+    savedSelect.addEventListener('change', () => {
+      syncActions();
+      const selected = savedFilters.get(savedSelect.value);
+      if (!selected) return;
+      feedback.textContent = '';
+      showReview(fillSavedFields(selected.criterios));
     });
 
     const saveFilter = async (action, selected, errorArea) => {
@@ -289,7 +311,61 @@
       event.preventDefault();
       saveFilter(dialogAction, dialogAction === 'criar' ? null : savedFilters.get(savedSelect.value), dialogError);
     });
-    renderSavedFilters();
+    renderSavedFilters(appliedSelection);
+
+    document.querySelector('.transactions-page').addEventListener('click', (event) => {
+      if (event.target.closest('[data-confirm-delete]')) window.clearTimeout(timer);
+    });
+    const deleteDraftToken = document.createElement('input');
+    deleteDraftToken.type = 'hidden';
+    deleteDraftToken.name = 'estado_filtros_retorno';
+    deleteForm.append(deleteDraftToken);
+    deleteForm.addEventListener('submit', () => {
+      deleteDraftToken.value = '';
+      if (new URL(deleteForm.action).searchParams.get('return_to') !== 'eventos') return;
+      const fields = captureFields();
+      const hasDraft = review || visibleFields.some((field) => fields[field.name] !== appliedFields[field.name]);
+      if (!hasDraft && savedSelect.value === appliedSelection) return;
+      try {
+        const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+        sessionStorage.setItem(deleteDraftKey, JSON.stringify({
+          token, fields, hasDraft, selected: savedSelect.value, unavailable: unavailableInReview,
+        }));
+        deleteDraftToken.value = token;
+      } catch {
+        // A URL de retorno preserva a consulta aplicada se o armazenamento da aba estiver indisponível.
+      }
+    });
+
+    const restoreDeleteDraft = () => {
+      const match = window.location.hash.match(/^#filtros-exclusao=([0-9a-f]{32})$/);
+      if (!match) return;
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+      let draft;
+      try {
+        draft = JSON.parse(sessionStorage.getItem(deleteDraftKey));
+        if (draft?.token !== match[1] || !draft.fields) return;
+        sessionStorage.removeItem(deleteDraftKey);
+      } catch {
+        return;
+      }
+      renderSavedFilters(draft.selected);
+      if (!draft.hasDraft) return;
+      for (const field of temporalFields) {
+        const value = draft.fields[field.name];
+        if (typeof value !== 'string') continue;
+        if (field.name === 'period' && !Array.from(field.options).some((option) => option.value === value)) {
+          const cycle = value.match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+          if (!cycle) continue;
+          field.add(new Option(`${cycle[2]}/${cycle[1]}`, value));
+        }
+        field.value = value;
+      }
+      const unavailable = fillSavedFields(draft.fields);
+      const previousUnavailable = Array.isArray(draft.unavailable) ? draft.unavailable : [];
+      showReview([...new Set([...previousUnavailable, ...unavailable])]);
+    };
+    restoreDeleteDraft();
 
     document.getElementById('periodFilter')?.addEventListener('change', submitAutomatically);
     filterForm.querySelectorAll('select, [data-card-invoice-grouping], [data-card-purchase-date]').forEach((field) => {
@@ -361,6 +437,6 @@
       window.clearTimeout(timer);
       if (!review) timer = window.setTimeout(submitAutomatically, 350);
     });
-  })();
+  });
 </script>
 {% endblock %}

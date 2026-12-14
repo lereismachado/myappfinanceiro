@@ -17,6 +17,7 @@ from financeiro.models import (
     Conta,
     EventoFinanceiro,
     Fatura,
+    FiltroLancamentos,
     MovimentoConta,
     NaturezaEvento,
     ParcelaCartao,
@@ -1201,6 +1202,70 @@ class LancamentosViewTests(TestCase):
         self.assertContains(resposta, 'id="groupCardInvoices"')
         self.assertContains(resposta, 'checked')
         self.assertContains(resposta, "group_card_invoices=1")
+
+    def test_excluir_lancamento_preserva_filtros_em_todos_os_ciclos(self):
+        for descricao in ("Despesa & serviço a excluir", "Despesa & serviço restante"):
+            criada = self.client.post(reverse("evento_novo"), self.dados_post(
+                descricao=descricao, pessoa=self.pessoa.pk, pessoa_nome_livre=self.pessoa.nome,
+            ))
+            self.assertEqual(criada.status_code, 302)
+
+        filtros = {
+            "period": "", "date_from": "04/10/2026", "date_to": "12/10/2026",
+            "account": self.conta.pk, "q": "Despesa & serviço", "nature": "DESPESA",
+            "person": self.pessoa.pk, "status": "REALIZADO", "group_card_invoices": "1",
+        }
+        pagina = self.client.get(reverse("eventos"), filtros)
+        self.assertEqual(pagina.context["total_registros"], 2)
+        linha = next(item for item in pagina.context["linhas"] if item.descricao.endswith("a excluir"))
+        resposta = self.client.post(f"{linha.excluir_url}?return_to=eventos&{pagina.context['filtros_query']}")
+
+        self.assert_redirecionamento_com_filtros(resposta, "eventos", filtros)
+        retorno = self.client.get(resposta.url)
+        self.assertEqual([item.descricao for item in retorno.context["linhas"]], ["Despesa & serviço restante"])
+        self.assertEqual(retorno.context["total_debitos"], Decimal("50.00"))
+        self.assertFalse(EventoFinanceiro.objects.filter(pk=linha.evento_id).exists())
+
+    def test_excluir_parcela_preserva_filtro_salvo_e_ajustes_mesmo_se_bloqueada(self):
+        cartao = Cartao.objects.create(usuario=self.usuario, nome="Cartão", dia_vencimento=10)
+        filtro_salvo = FiltroLancamentos.objects.create(
+            usuario=self.usuario, nome="Cartão salvo", criterios={"card": str(cartao.pk), "q": "Busca original"},
+        )
+        criada = self.client.post(reverse("evento_novo"), self.dados_post(
+            descricao="Compra revista", origem="CARTAO", conta="", cartao=cartao.pk, ciclo="2026-10",
+        ))
+        self.assertEqual(criada.status_code, 302)
+        parcela = ParcelaCartao.objects.get(compra__evento__descricao="Compra revista")
+        filtros = {
+            "period": "2026-10", "date_from": "04/10/2026", "date_to": "",
+            "card": cartao.pk, "origin": "CARTAO", "q": "Compra revista", "filtro_salvo": filtro_salvo.pk,
+            "card_purchase_date": "1",
+        }
+        pagina = self.client.get(reverse("eventos"), filtros)
+        self.assertEqual(pagina.context["filtro_salvo_selecionado"], str(filtro_salvo.pk))
+        self.assertEqual(pagina.context["total_registros"], 1)
+        linha = pagina.context["linhas"][0]
+        destino = f"{linha.excluir_url}?return_to=eventos&{pagina.context['filtros_query']}"
+
+        parcela.fatura.status = Fatura.Status.FECHADA
+        parcela.fatura.save(update_fields=["status"])
+        bloqueada = self.client.post(destino, {"estado_filtros_retorno": "fragmento inválido"})
+        self.assert_redirecionamento_com_filtros(bloqueada, "eventos", filtros)
+        self.assertEqual(urlsplit(bloqueada.url).fragment, "")
+        self.assertContains(self.client.get(bloqueada.url), "A fatura está fechada")
+        self.assertTrue(ParcelaCartao.objects.filter(pk=parcela.pk).exists())
+
+        parcela.fatura.status = Fatura.Status.ABERTA
+        parcela.fatura.save(update_fields=["status"])
+        token = "a" * 32
+        excluida = self.client.post(destino, {"estado_filtros_retorno": token})
+        self.assert_redirecionamento_com_filtros(excluida, "eventos", filtros)
+        self.assertEqual(urlsplit(excluida.url).fragment, f"filtros-exclusao={token}")
+        retorno = self.client.get(excluida.url)
+        self.assertEqual(retorno.context["filtro_salvo_selecionado"], str(filtro_salvo.pk))
+        self.assertEqual(retorno.context["busca"], "Compra revista")
+        self.assertEqual(retorno.context["total_registros"], 0)
+        self.assertFalse(ParcelaCartao.objects.filter(pk=parcela.pk).exists())
 
     def test_pagina_exibe_fatura_agrupada_sem_acoes_individuais(self):
         cartao = Cartao.objects.create(
